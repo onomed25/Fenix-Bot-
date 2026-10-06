@@ -150,13 +150,14 @@ func GetLogChannelPeer(ctx context.Context, api *tg.Client, peerStorage *storage
 	case *tg.InputPeerEmpty:
 		break
 	case *tg.InputPeerChannel:
-		return &tg.InputChannel{
-			ChannelID:  peer.ChannelID,
-			AccessHash: peer.AccessHash,
-		}, nil
-	default:
-		return nil, errors.New("unexpected type of input peer")
+		if peer.AccessHash != 0 {
+			return &tg.InputChannel{
+				ChannelID:  peer.ChannelID,
+				AccessHash: peer.AccessHash,
+			}, nil
+		}
 	}
+
 	inputChannel := &tg.InputChannel{
 		ChannelID: config.ValueOf.LogChannelID,
 	}
@@ -171,8 +172,12 @@ func GetLogChannelPeer(ctx context.Context, api *tg.Client, peerStorage *storage
 	if !ok {
 		return nil, errors.New("type assertion to *tg.Channel failed")
 	}
-	// Bruh, I literally have to call library internal functions at this point
+	if channel.AccessHash == 0 {
+		return nil, errors.New("channel has zero access hash")
+	}
+
 	peerStorage.AddPeer(channel.GetID(), channel.AccessHash, storage.TypeChannel, "")
+	peerStorage.AddPeer(config.ValueOf.LogChannelID, channel.AccessHash, storage.TypeChannel, "")
 	return channel.AsInput(), nil
 }
 

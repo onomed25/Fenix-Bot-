@@ -17,13 +17,12 @@ var rootCmd = &cobra.Command{
 	Example:           "fsb run --port 8080",
 	Version:           versionString,
 	CompletionOptions: cobra.CompletionOptions{DisableDefaultCmd: true},
-	Run: func(cmd *cobra.Command, args []string) {
-		cmd.Help()
-	},
+	Run:               runApp,
 }
 
 func init() {
 	config.SetFlagsFromConfig(runCmd)
+	config.SetFlagsFromConfig(rootCmd)
 	rootCmd.AddCommand(runCmd)
 	rootCmd.AddCommand(sessionCmd)
 	rootCmd.SetVersionTemplate(fmt.Sprintf(`Telegram File Stream Bot version %s`, versionString))

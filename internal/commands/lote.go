@@ -8,10 +8,13 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/url"
+	"os"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"EverythingSuckz/fsb/config"
 	"EverythingSuckz/fsb/internal/utils"
@@ -38,25 +41,57 @@ type CinemetaSearchResult struct {
 	Year string
 }
 
+type CinemetaVideo struct {
+	Season  int    `json:"season"`
+	Episode int    `json:"episode"`
+	Number  int    `json:"number"`
+	Title   string `json:"name"`
+}
+
+type MultiMovieItem struct {
+	ImdbID  string      `json:"id"`
+	Title   string      `json:"title"`
+	Year    string      `json:"year"`
+	Streams []StreamObj `json:"streams"`
+}
+
 type LoteState struct {
-	Step             int // 2: Type, 3: Search, 4: MatchSelection, 5: Audio, 6: Season, 7: StartEp, 8: Files
-	Colaborador      string
-	Type             string // "movie" or "series"
-	ImdbID           string
-	Title            string
-	Audio            string
-	EditingAudio     bool
-	Season           int
-	CurrentEp        int
-	AutoDetectSeason bool
-	AutoDetectEp     bool
-	MovieStreams     []StreamObj
-	SeriesStreams    map[string]map[string][]StreamObj // Season -> Ep -> []StreamObj
-	SearchResults    []CinemetaSearchResult
-	Mutex            sync.Mutex // Per-user lock for processing files & messages
+	Step              int // 2: Type, 3: Search, 4: MatchSelection, 5: Audio, 6: Season, 7: StartEp, 8: Files
+	Colaborador       string
+	Type              string // "movie", "series", "multi_movie"
+	ImdbID            string
+	Title             string
+	Audio             string
+	EditingAudio      bool
+	Season            int
+	CurrentEp         int
+	IsAbsoluteEp      bool
+	CurrentAbsoluteEp int
+	SeriesVideos      []CinemetaVideo
+	AutoDetectSeason  bool
+	AutoDetectEp      bool
+	AutoDetectAudio   bool
+	MovieStreams      []StreamObj
+	SeriesStreams     map[string]map[string][]StreamObj // Season -> Ep -> []StreamObj
+	MultiMovies       map[string]*MultiMovieItem        // ImdbID -> MultiMovieItem
+	MultiMovieOrder   []string                          // Preserves order of addition
+	SearchResults     []CinemetaSearchResult
+	Mutex             sync.Mutex // Per-user lock for processing files & messages
 }
 
 var (
+	// Audio detection patterns
+	dualAudioRegex = regexp.MustCompile(`(?i)\b(?:dual[\s\-_.]*(?:[aá]udio)?|multi[\s\-_.]*[aá]udio|dublado[\s\-_.]+e[\s\-_.]+legendado|dub\+leg)\b`)
+	legRegex       = regexp.MustCompile(`(?i)(?:\blegendados?\b|\blegendas?\b|\[\s*leg\s*\]|\(\s*leg\s*\)|[\.\s\-_]leg[\.\s\-_]|#legendado|\bsoftsubs?\b|\bhardsubs?\b)`)
+	dubRegex       = regexp.MustCompile(`(?i)(?:\bdublados?\b|\bdublagem\b|\[\s*dub\s*\]|\(\s*dub\s*\)|[\.\s\-_]dub[\.\s\-_]|#dublado)`)
+	nacionalRegex  = regexp.MustCompile(`(?i)(?:\bnacional\b|\bportugu[eê]s\b|\bpt[\s\-_]*br\b)`)
+	engRegex       = regexp.MustCompile(`(?i)(?:\bingl[eê]s\b|\benglish\b|\[\s*eng\s*\]|\(\s*eng\s*\)|[\.\s\-_]eng[\.\s\-_])`)
+
+	// Movie title and year patterns
+	yearRegex           = regexp.MustCompile(`(?:\b|[\(\[\.\-_])(19\d\d|20\d\d)(?:\b|[\)\]\.\-_])`)
+	cleanMovieTagsRegex = regexp.MustCompile(`(?i)\b(?:2160p|1080p|720p|480p|360p|4k|2k|8k|x264|x265|h264|h265|hevc|10bit|8bit|aac|flac|mp3|dvdrip|bluray|web-dl|webrip|web|hdtv|hdrip|dual(?:\s*[\-_.]*\s*[aá]udio)?|dublado|legendado|nacional|pt[\s\-_]*br|multi[\s\-_]*audio|repack|proper|remux)\b`)
+	imdbIDRegex         = regexp.MustCompile(`\b(tt\d{7,8})\b`)
+
 	// Chapter / Daily markers: "CAPITULO [X]", "QUARTA FEIRA", etc.
 	chapterRegex = regexp.MustCompile(`(?i)(` +
 		`\bcap[ií]tulos?\b` +
@@ -70,24 +105,202 @@ var (
 	chapterNumOrdinalRegex = regexp.MustCompile(`(?i)\b(\d{1,4})\s*º?\s*cap[ií]tulo\b`)
 
 	// Series patterns
-	sePatternRegex        = regexp.MustCompile(`(?i)(?:^|[^a-zA-Z0-9])[ST](\d{1,2})[\.\-\_\s]*E(\d{1,3})(?:[^a-zA-Z0-9]|$)`)
+	sePatternRegex        = regexp.MustCompile(`(?i)(?:^|[^a-zA-Z0-9])[ST](\d{1,2})[\.\-\_\s]*(?:E|EP)[\.\-\_\s]*(\d{1,3})(?:[^a-zA-Z0-9]|$)`)
 	xPatternRegex         = regexp.MustCompile(`(?i)(?:^|[^a-zA-Z0-9])(\d{1,2})x(\d{1,3})(?:[^a-zA-Z0-9]|$)`)
 	seasonOrdinalRegex    = regexp.MustCompile(`(?i)(?:^|[^a-zA-Z0-9])(\d{1,2})\s*(?:[ªºa]|ª|º)?[\s\.\-_]*temporada(?:[^a-zA-Z0-9]|$)`)
-	seasonWordRegex       = regexp.MustCompile(`(?i)\b(?:temporada|season|temp\.?)[\s\.\-_:]*S?(\d{1,2})\b`)
+	seasonWordRegex       = regexp.MustCompile(`(?i)(?:^|[^a-zA-Z0-9])(?:temporada|season|temp\.?)[\s\.\-_:]*S?(\d{1,2})(?:[^a-zA-Z0-9]|$)`)
 	seasonStandaloneRegex = regexp.MustCompile(`(?i)(?:^|[^a-zA-Z0-9])[ST](\d{1,2})(?:[^a-zA-Z0-9]|$)`)
-	epWordRegex           = regexp.MustCompile(`(?i)\b(?:epis[oó]dio|episode|ep\.?)[\s\.\-_:]*E?(\d{1,3})\b`)
-	epStandaloneRegex     = regexp.MustCompile(`(?i)(?:^|[^a-zA-Z0-9])E(\d{1,3})(?:[^a-zA-Z0-9]|$)`)
+	epWordRegex           = regexp.MustCompile(`(?i)(?:^|[^a-zA-Z0-9])(?:epis[oó]dio|episode|ep\.?)[\s\.\-_:]*E?(\d{1,4})(?:[^a-zA-Z0-9]|$)`)
+	epStandaloneRegex     = regexp.MustCompile(`(?i)(?:^|[^a-zA-Z0-9])(?:E|EP)[\.\-\_\s]*(\d{1,4})(?:[^a-zA-Z0-9]|$)`)
+
+	// Absolute episode detection patterns
+	absEpExplicitRegex   = regexp.MustCompile(`(?i)\b(?:epis[oó]dio|episode|ep\.?)\s*E?(\d{1,4})\b`)
+	absEpStandaloneRegex = regexp.MustCompile(`(?i)(?:^|[^a-zA-Z0-9])E(\d{1,4})(?:[^a-zA-Z0-9]|$)`)
+	absEpDashRegex       = regexp.MustCompile(`(?:^|[\s\.\-])-\s*(\d{1,4})(?:[\s\.\-\]]|$)`)
+	absEpPureNumRegex    = regexp.MustCompile(`^\s*(\d{1,4})\s*$`)
+	absEpTrailingRegex   = regexp.MustCompile(`(?:^|[\s\._])(\d{1,4})(?:\s*\[|\s*\(|\s*$)`)
+	cleanTagsRegex       = regexp.MustCompile(`(?i)\b(?:2160p|1080p|720p|480p|360p|4k|2k|8k|x264|x265|h264|h265|hevc|10bit|8bit|aac|flac|mp3|dvdrip|bluray|web-dl|webrip)\b`)
+	extRegex             = regexp.MustCompile(`\.[a-zA-Z0-9]{2,5}$`)
 )
+
+type FenixhubConfig struct {
+	APIURL             string `json:"api_url"`
+	Password           string `json:"password"`
+	DefaultColaborador string `json:"default_colaborador"`
+}
+
+func getFenixhubConfig() FenixhubConfig {
+	cfg := FenixhubConfig{
+		APIURL:   config.ValueOf.FenixFlixAPIURL,
+		Password: config.ValueOf.FenixFlixPassword,
+	}
+	data, err := os.ReadFile("fenixhub_config.json")
+	if err == nil {
+		var saved FenixhubConfig
+		if err := json.Unmarshal(data, &saved); err == nil {
+			if cfg.APIURL == "" && saved.APIURL != "" {
+				cfg.APIURL = saved.APIURL
+			}
+			if cfg.Password == "" && saved.Password != "" {
+				cfg.Password = saved.Password
+			}
+			if saved.DefaultColaborador != "" {
+				cfg.DefaultColaborador = saved.DefaultColaborador
+			}
+		}
+	}
+	if cfg.APIURL == "" {
+		cfg.APIURL = "http://localhost:3000/upload"
+		if cfg.Password == "" {
+			cfg.Password = "admin"
+		}
+	}
+	return cfg
+}
+
+func saveFenixhubConfig(cfg FenixhubConfig) error {
+	bytes, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile("fenixhub_config.json", bytes, 0644)
+}
+
+func DetectAudio(fileName, caption string) string {
+	combined := fileName + " " + caption
+	if dualAudioRegex.MatchString(combined) {
+		return "Dual Áudio"
+	}
+	if legRegex.MatchString(combined) {
+		return "Legendado"
+	}
+	if dubRegex.MatchString(combined) {
+		return "Dublado"
+	}
+	if nacionalRegex.MatchString(combined) {
+		return "Português (PT-BR)"
+	}
+	if engRegex.MatchString(combined) {
+		return "English"
+	}
+	return ""
+}
+
+func CleanMovieTitleAndYear(fileName, caption string) (title string, year string, explicitImdbID string) {
+	combined := fileName + " " + caption
+	if m := imdbIDRegex.FindStringSubmatch(combined); len(m) > 1 {
+		explicitImdbID = m[1]
+	}
+
+	target := fileName
+	if caption != "" && !strings.HasPrefix(strings.TrimSpace(caption), "/") && len(caption) < 100 {
+		target = caption
+	}
+
+	cleaned := extRegex.ReplaceAllString(target, "")
+	if m := yearRegex.FindStringSubmatch(cleaned); len(m) > 1 {
+		year = m[1]
+		loc := yearRegex.FindStringIndex(cleaned)
+		if loc != nil {
+			cleaned = cleaned[:loc[0]]
+		}
+	}
+
+	cleaned = cleanMovieTagsRegex.ReplaceAllString(cleaned, " ")
+	cleaned = imdbIDRegex.ReplaceAllString(cleaned, " ")
+	cleaned = strings.ReplaceAll(cleaned, ".", " ")
+	cleaned = strings.ReplaceAll(cleaned, "_", " ")
+	cleaned = strings.ReplaceAll(cleaned, "-", " ")
+	cleaned = strings.ReplaceAll(cleaned, "[", " ")
+	cleaned = strings.ReplaceAll(cleaned, "]", " ")
+	cleaned = strings.ReplaceAll(cleaned, "(", " ")
+	cleaned = strings.ReplaceAll(cleaned, ")", " ")
+	title = strings.TrimSpace(strings.Join(strings.Fields(cleaned), " "))
+	return title, year, explicitImdbID
+}
+
+func findMovieForBatch(fileName, caption string) (imdbID, title, year string, err error) {
+	cleanTitle, yearFound, explicitID := CleanMovieTitleAndYear(fileName, caption)
+	if explicitID != "" {
+		detailTitle, err := fetchCinemetaDetails("movie", explicitID)
+		if err == nil {
+			return explicitID, detailTitle, yearFound, nil
+		}
+		return explicitID, explicitID, yearFound, nil
+	}
+
+	if cleanTitle == "" {
+		return "", "", "", fmt.Errorf("não foi possível identificar o título do filme a partir do arquivo")
+	}
+
+	// 1. Search Cinemeta with cleanTitle
+	results, err := queryCinemetaCatalog("movie", cleanTitle)
+	if err == nil && len(results) > 0 {
+		if yearFound != "" {
+			for _, r := range results {
+				if r.Year == yearFound {
+					return r.ID, r.Name, r.Year, nil
+				}
+			}
+			yInt, _ := strconv.Atoi(yearFound)
+			for _, r := range results {
+				if r.Year != "" {
+					rInt, _ := strconv.Atoi(r.Year)
+					if rInt > 0 && (rInt == yInt-1 || rInt == yInt+1) {
+						return r.ID, r.Name, r.Year, nil
+					}
+				}
+			}
+		}
+	}
+
+	// If title ended with " 1", " 01", " I", try stripping and searching
+	if strings.HasSuffix(cleanTitle, " 1") || strings.HasSuffix(cleanTitle, " 01") || strings.HasSuffix(cleanTitle, " I") {
+		stripped := strings.TrimSpace(strings.TrimSuffix(strings.TrimSuffix(cleanTitle, " 01"), " 1"))
+		stripped = strings.TrimSpace(strings.TrimSuffix(stripped, " I"))
+		if stripped != "" {
+			resultsStripped, err2 := queryCinemetaCatalog("movie", stripped)
+			if err2 == nil && len(resultsStripped) > 0 {
+				if yearFound != "" {
+					for _, r := range resultsStripped {
+						if r.Year == yearFound {
+							return r.ID, r.Name, r.Year, nil
+						}
+					}
+				}
+				return resultsStripped[0].ID, resultsStripped[0].Name, resultsStripped[0].Year, nil
+			}
+		}
+	}
+
+	if len(results) > 0 {
+		return results[0].ID, results[0].Name, results[0].Year, nil
+	}
+
+	return "", "", "", fmt.Errorf("nenhum resultado encontrado no catálogo para '%s'", cleanTitle)
+}
 
 func extractColaborador(u *ext.Update) string {
 	if u.EffectiveMessage != nil {
 		text := strings.TrimSpace(u.EffectiveMessage.Text)
 		if strings.HasPrefix(text, "/lote") {
 			arg := strings.TrimSpace(strings.TrimPrefix(text, "/lote"))
-			if arg != "" {
-				return arg
+			parts := strings.Fields(arg)
+			var nonFlags []string
+			for _, p := range parts {
+				lower := strings.ToLower(p)
+				if lower != "franquia" && lower != "saga" && lower != "multi" && lower != "colecao" && lower != "coleção" {
+					nonFlags = append(nonFlags, p)
+				}
+			}
+			if len(nonFlags) > 0 {
+				return strings.Join(nonFlags, " ")
 			}
 		}
+	}
+	cfg := getFenixhubConfig()
+	if cfg.DefaultColaborador != "" {
+		return cfg.DefaultColaborador
 	}
 	if user := u.EffectiveUser(); user != nil {
 		if user.Username != "" {
@@ -212,6 +425,164 @@ func DetectSeasonAndEpisode(fileName, caption string) (season int, episode int, 
 	return season, episode, false
 }
 
+func DetectAbsoluteEpisode(fileName, caption string) int {
+	search := func(text string) int {
+		if text == "" {
+			return 0
+		}
+		// Strip extension
+		cleaned := extRegex.ReplaceAllString(text, "")
+		// Replace underscores with spaces
+		cleaned = strings.ReplaceAll(cleaned, "_", " ")
+		// Remove resolution and codec tags
+		cleaned = cleanTagsRegex.ReplaceAllString(cleaned, " ")
+
+		// 1. Explicit markers: "Episodio 33", "Ep 33", "Episode 1085", "ep.50"
+		if m := absEpExplicitRegex.FindStringSubmatch(cleaned); len(m) > 1 {
+			if val, err := strconv.Atoi(m[1]); err == nil && val > 0 {
+				return val
+			}
+		}
+
+		// 2. Standalone E: " E33 "
+		if m := absEpStandaloneRegex.FindStringSubmatch(cleaned); len(m) > 1 {
+			if val, err := strconv.Atoi(m[1]); err == nil && val > 0 {
+				return val
+			}
+		}
+
+		// 3. Anime dash format: " - 033 ", " - 1085 "
+		if m := absEpDashRegex.FindStringSubmatch(cleaned); len(m) > 1 {
+			if val, err := strconv.Atoi(m[1]); err == nil && val > 0 {
+				return val
+			}
+		}
+
+		// 4. Pure number file: "01", "26", "033"
+		trimmed := strings.TrimSpace(cleaned)
+		if m := absEpPureNumRegex.FindStringSubmatch(trimmed); len(m) > 1 {
+			if val, err := strconv.Atoi(m[1]); err == nil && val > 0 {
+				return val
+			}
+		}
+
+		// 5. Trailing number before brackets or end: "Naruto Shippuden 033"
+		if m := absEpTrailingRegex.FindStringSubmatch(cleaned); len(m) > 1 {
+			if val, err := strconv.Atoi(m[1]); err == nil && val > 0 {
+				if val < 1990 || val > 2029 {
+					return val
+				}
+			}
+		}
+
+		return 0
+	}
+
+	if e := search(fileName); e > 0 {
+		return e
+	}
+	if e := search(caption); e > 0 {
+		return e
+	}
+	return 0
+}
+
+func (s *LoteState) MapAbsoluteToSeasonEp(absEp int) (season, ep int, title string) {
+	if len(s.SeriesVideos) == 0 {
+		if absEp < 1 {
+			absEp = 1
+		}
+		return 1, absEp, ""
+	}
+	if absEp < 1 {
+		absEp = 1
+	}
+	if absEp <= len(s.SeriesVideos) {
+		v := s.SeriesVideos[absEp-1]
+		return v.Season, v.Episode, v.Title
+	}
+	// Beyond known episodes in IMDb (e.g. newly airing): append to last season
+	last := s.SeriesVideos[len(s.SeriesVideos)-1]
+	diff := absEp - len(s.SeriesVideos)
+	return last.Season, last.Episode + diff, ""
+}
+
+func (s *LoteState) MapSeasonEpToAbsolute(season, ep int) int {
+	for i, v := range s.SeriesVideos {
+		if v.Season == season && v.Episode == ep {
+			return i + 1
+		}
+	}
+	if season == 1 {
+		return ep
+	}
+	return 0
+}
+
+func determineBatchAbsoluteEp(state *LoteState, fileName, caption string) (season int, ep int, absNum int, epTitle string) {
+	if state.AutoDetectEp {
+		detSeason, detEp, _ := DetectSeasonAndEpisode(fileName, caption)
+		if detSeason > 0 && detEp > 0 {
+			mappedAbs := state.MapSeasonEpToAbsolute(detSeason, detEp)
+			if mappedAbs > 0 {
+				absNum = mappedAbs
+			}
+		}
+
+		if absNum == 0 {
+			detAbs := DetectAbsoluteEpisode(fileName, caption)
+			if detAbs > 0 {
+				absNum = detAbs
+			} else {
+				absNum = state.CurrentAbsoluteEp
+			}
+		}
+	} else {
+		absNum = state.CurrentAbsoluteEp
+	}
+
+	if absNum < 1 {
+		absNum = 1
+	}
+
+	season, ep, epTitle = state.MapAbsoluteToSeasonEp(absNum)
+	return season, ep, absNum, epTitle
+}
+
+func determineBatchSeasonAndEp(state *LoteState, fileName, caption string) (season int, ep int) {
+	season = state.Season
+	ep = state.CurrentEp
+
+	if state.AutoDetectSeason || state.AutoDetectEp {
+		detSeason, detEp, isChapter := DetectSeasonAndEpisode(fileName, caption)
+		if isChapter {
+			// Chapter exception: Force season 1 only if auto-detecting season
+			if state.AutoDetectSeason {
+				season = 1
+			}
+			if state.AutoDetectEp && detEp > 0 {
+				ep = detEp
+			}
+		} else {
+			if state.AutoDetectSeason && detSeason > 0 {
+				season = detSeason
+			}
+			if state.AutoDetectEp && detEp > 0 {
+				ep = detEp
+			}
+		}
+	}
+
+	if season < 1 {
+		season = 1
+	}
+	if ep < 1 {
+		ep = 1
+	}
+
+	return season, ep
+}
+
 func getSearchBackMarkup() *tg.ReplyInlineMarkup {
 	return &tg.ReplyInlineMarkup{
 		Rows: []tg.KeyboardButtonRow{
@@ -280,6 +651,14 @@ func getSkipSeasonMarkup() *tg.ReplyInlineMarkup {
 			{
 				Buttons: []tg.KeyboardButtonClass{
 					&tg.KeyboardButtonCallback{
+						Text: "🔢 Episódios Absolutos",
+						Data: []byte("lote_absolute_ep"),
+					},
+				},
+			},
+			{
+				Buttons: []tg.KeyboardButtonClass{
+					&tg.KeyboardButtonCallback{
 						Text: "⏩ Deixar em branco (Auto-detectar)",
 						Data: []byte("lote_skip_season"),
 					},
@@ -302,7 +681,44 @@ func getSkipSeasonMarkup() *tg.ReplyInlineMarkup {
 }
 
 func sendSeasonPrompt(ctx *ext.Context, u *ext.Update) {
-	sendLoteResponse(ctx, u, "Qual é a temporada do lote? (Ex: 1 ou deixe em branco para detecção automática):", getSkipSeasonMarkup())
+	sendLoteResponse(ctx, u, "Qual é a temporada do lote?\n\n• Digite o número da temporada (Ex: `1`)\n• Clique em **⏩ Deixar em branco** para detecção automática\n• Ou clique em **🔢 Episódios Absolutos** se a série/anime usa numeração contínua sem temporadas no arquivo (o bot converterá para as temporadas do IMDb):", getSkipSeasonMarkup())
+}
+
+func getSkipAbsoluteEpMarkup() *tg.ReplyInlineMarkup {
+	return &tg.ReplyInlineMarkup{
+		Rows: []tg.KeyboardButtonRow{
+			{
+				Buttons: []tg.KeyboardButtonClass{
+					&tg.KeyboardButtonCallback{
+						Text: "⏩ Deixar em branco (Auto-detectar)",
+						Data: []byte("lote_skip_abs_ep"),
+					},
+				},
+			},
+			{
+				Buttons: []tg.KeyboardButtonClass{
+					&tg.KeyboardButtonCallback{
+						Text: "🔙 Voltar (Temporada)",
+						Data: []byte("lote_back_to_season"),
+					},
+					&tg.KeyboardButtonCallback{
+						Text: "❌ Cancelar",
+						Data: []byte("lote_cancelar"),
+					},
+				},
+			},
+		},
+	}
+}
+
+func sendAbsoluteEpPrompt(ctx *ext.Context, u *ext.Update, state *LoteState, numSeasons, totalEps int) error {
+	var info string
+	if numSeasons > 0 && totalEps > 0 {
+		info = fmt.Sprintf("🔢 **Modo Episódios Absolutos ativado!**\n- **Série**: %s (`%s`)\n- **Estrutura IMDb**: **%d temporada(s)** e **%d episódios** cadastrados.\n\nQual é o **número do episódio absoluto inicial**? (Ex: `1` para começar do ep 1, `33` para começar no 33, ou deixe em branco para detecção automática):", state.Title, state.ImdbID, numSeasons, totalEps)
+	} else {
+		info = fmt.Sprintf("🔢 **Modo Episódios Absolutos ativado!**\n- **Série**: %s (`%s`)\n\nQual é o **número do episódio absoluto inicial**? (Ex: `1` ou deixe em branco para detecção automática):", state.Title, state.ImdbID)
+	}
+	return sendLoteResponse(ctx, u, info, getSkipAbsoluteEpMarkup())
 }
 
 func getSkipEpMarkup() *tg.ReplyInlineMarkup {
@@ -420,6 +836,11 @@ func handleVoltar(ctx *ext.Context, u *ext.Update, state *LoteState) {
 			sendLoteResponse(ctx, u, fmt.Sprintf("Alteração cancelada. Áudio mantido: **%s**.\n\nEnvie os arquivos de vídeo ou clique em **Concluir Lote**.", state.Audio), getWaitingFilesMarkup(state))
 			return
 		}
+		if state.Type == "multi_movie" {
+			state.Step = 2
+			sendTypePrompt(ctx, u)
+			return
+		}
 		if len(state.SearchResults) > 0 {
 			state.Step = 4
 			sendMatchSelectionPrompt(ctx, u, state.SearchResults)
@@ -432,11 +853,16 @@ func handleVoltar(ctx *ext.Context, u *ext.Update, state *LoteState) {
 		state.EditingAudio = false
 		sendAudioPrompt(ctx, u, state.Title, state.ImdbID, false)
 	case 7:
+		if state.IsAbsoluteEp {
+			state.IsAbsoluteEp = false
+		}
 		state.Step = 6
 		sendSeasonPrompt(ctx, u)
 	case 8:
 		hasFiles := false
 		if state.Type == "movie" && len(state.MovieStreams) > 0 {
+			hasFiles = true
+		} else if state.Type == "multi_movie" && len(state.MultiMovies) > 0 {
 			hasFiles = true
 		} else if state.Type == "series" && len(state.SeriesStreams) > 0 {
 			hasFiles = true
@@ -447,7 +873,19 @@ func handleVoltar(ctx *ext.Context, u *ext.Update, state *LoteState) {
 		} else {
 			if state.Type == "series" {
 				state.Step = 7
-				sendEpPrompt(ctx, u)
+				if state.IsAbsoluteEp {
+					uniqueSeasons := make(map[int]bool)
+					for _, v := range state.SeriesVideos {
+						uniqueSeasons[v.Season] = true
+					}
+					sendAbsoluteEpPrompt(ctx, u, state, len(uniqueSeasons), len(state.SeriesVideos))
+				} else {
+					sendEpPrompt(ctx, u)
+				}
+			} else if state.Type == "multi_movie" {
+				state.Step = 5
+				state.EditingAudio = false
+				sendAudioPrompt(ctx, u, "Franquia / Multi-Filmes", "auto", false)
 			} else {
 				state.Step = 5
 				state.EditingAudio = false
@@ -458,9 +896,10 @@ func handleVoltar(ctx *ext.Context, u *ext.Update, state *LoteState) {
 }
 
 func getWaitingFilesMarkup(state *LoteState) tg.ReplyMarkupClass {
-	if state.Type == "movie" {
+	if state.Type == "movie" || state.Type == "multi_movie" {
 		bottomRow := tg.KeyboardButtonRow{}
-		if len(state.MovieStreams) == 0 {
+		hasFiles := len(state.MovieStreams) > 0 || len(state.MultiMovies) > 0
+		if !hasFiles {
 			bottomRow.Buttons = append(bottomRow.Buttons, &tg.KeyboardButtonCallback{Text: "🔙 Voltar", Data: []byte("lote_back_from_files")})
 		}
 		bottomRow.Buttons = append(bottomRow.Buttons, &tg.KeyboardButtonCallback{Text: "❌ Cancelar", Data: []byte("lote_cancelar")})
@@ -479,22 +918,44 @@ func getWaitingFilesMarkup(state *LoteState) tg.ReplyMarkupClass {
 	}
 
 	// Series/Anime markup
-	row1 := tg.KeyboardButtonRow{
-		Buttons: []tg.KeyboardButtonClass{
-			&tg.KeyboardButtonCallback{Text: fmt.Sprintf("➕ Temp (S%d)", state.Season+1), Data: []byte("lote_inc_season")},
-		},
-	}
-	if state.Season > 1 {
-		row1.Buttons = append(row1.Buttons, &tg.KeyboardButtonCallback{Text: fmt.Sprintf("➖ Temp (S%d)", state.Season-1), Data: []byte("lote_dec_season")})
-	}
+	var row1 tg.KeyboardButtonRow
+	var row2 tg.KeyboardButtonRow
 
-	row2 := tg.KeyboardButtonRow{
-		Buttons: []tg.KeyboardButtonClass{
-			&tg.KeyboardButtonCallback{Text: fmt.Sprintf("➕ Ep (E%d)", state.CurrentEp+1), Data: []byte("lote_inc_ep")},
-		},
-	}
-	if state.CurrentEp > 1 {
-		row2.Buttons = append(row2.Buttons, &tg.KeyboardButtonCallback{Text: fmt.Sprintf("➖ Ep (E%d)", state.CurrentEp-1), Data: []byte("lote_dec_ep")})
+	if state.IsAbsoluteEp {
+		absNext := state.CurrentAbsoluteEp
+		sNext, eNext, _ := state.MapAbsoluteToSeasonEp(absNext)
+		row1 = tg.KeyboardButtonRow{
+			Buttons: []tg.KeyboardButtonClass{
+				&tg.KeyboardButtonCallback{Text: fmt.Sprintf("➕ Ep Abs (#%d)", absNext+1), Data: []byte("lote_inc_abs_ep")},
+			},
+		}
+		if absNext > 1 {
+			row1.Buttons = append(row1.Buttons, &tg.KeyboardButtonCallback{Text: fmt.Sprintf("➖ Ep Abs (#%d)", absNext-1), Data: []byte("lote_dec_abs_ep")})
+		}
+
+		row2 = tg.KeyboardButtonRow{
+			Buttons: []tg.KeyboardButtonClass{
+				&tg.KeyboardButtonCallback{Text: fmt.Sprintf("🔢 #%d ➔ S%02dE%02d", absNext, sNext, eNext), Data: []byte("lote_info_abs")},
+			},
+		}
+	} else {
+		row1 = tg.KeyboardButtonRow{
+			Buttons: []tg.KeyboardButtonClass{
+				&tg.KeyboardButtonCallback{Text: fmt.Sprintf("➕ Temp (S%d)", state.Season+1), Data: []byte("lote_inc_season")},
+			},
+		}
+		if state.Season > 1 {
+			row1.Buttons = append(row1.Buttons, &tg.KeyboardButtonCallback{Text: fmt.Sprintf("➖ Temp (S%d)", state.Season-1), Data: []byte("lote_dec_season")})
+		}
+
+		row2 = tg.KeyboardButtonRow{
+			Buttons: []tg.KeyboardButtonClass{
+				&tg.KeyboardButtonCallback{Text: fmt.Sprintf("➕ Ep (E%d)", state.CurrentEp+1), Data: []byte("lote_inc_ep")},
+			},
+		}
+		if state.CurrentEp > 1 {
+			row2.Buttons = append(row2.Buttons, &tg.KeyboardButtonCallback{Text: fmt.Sprintf("➖ Ep (E%d)", state.CurrentEp-1), Data: []byte("lote_dec_ep")})
+		}
 	}
 
 	row3 := tg.KeyboardButtonRow{
@@ -520,6 +981,112 @@ func getWaitingFilesMarkup(state *LoteState) tg.ReplyMarkupClass {
 	}
 }
 
+func siteLote(ctx *ext.Context, u *ext.Update) error {
+	chatId := u.EffectiveChat().GetID()
+	peerChatId := ctx.PeerStorage.GetPeerById(chatId)
+	if peerChatId.Type != int(storage.TypeUser) {
+		return dispatcher.EndGroups
+	}
+
+	if len(config.ValueOf.AllowedUsers) != 0 && !utils.Contains(config.ValueOf.AllowedUsers, chatId) {
+		sendLoteResponse(ctx, u, "Você não está autorizado a usar este bot.", nil)
+		return dispatcher.EndGroups
+	}
+
+	text := ""
+	if u.EffectiveMessage != nil {
+		text = strings.TrimSpace(u.EffectiveMessage.Text)
+	}
+
+	parts := strings.Fields(text)
+	cfg := getFenixhubConfig()
+
+	if len(parts) <= 1 {
+		status := "⚠️ Não testado"
+		if cfg.APIURL != "" {
+			client := &http.Client{Timeout: 5 * time.Second}
+			checkURL := strings.TrimSuffix(cfg.APIURL, "/upload") + "/"
+			resp, err := client.Get(checkURL)
+			if err == nil {
+				status = fmt.Sprintf("🟢 Online (%s)", resp.Status)
+				resp.Body.Close()
+			} else {
+				status = fmt.Sprintf("🔴 Erro: %s", err.Error())
+			}
+		}
+		colabStr := cfg.DefaultColaborador
+		if colabStr == "" {
+			colabStr = "(usando nome do Telegram)"
+		}
+		msg := fmt.Sprintf("🌐 **Configuração Fenixhub:**\n\n- **URL de Envio**: `%s`\n- **Senha Admin**: `%s`\n- **Status do Servidor**: %s\n- **Colaborador Padrão**: `%s`\n\n**Comandos:**\n`/site <url> [senha]` - Define e salva a URL e senha do site\n`/site off` - Desativa envio automático\n`/colaborador <nome>` - Salva o colaborador padrão", cfg.APIURL, cfg.Password, status, colabStr)
+		sendLoteResponse(ctx, u, msg, nil)
+		return dispatcher.EndGroups
+	}
+
+	arg1 := parts[1]
+	if strings.EqualFold(arg1, "off") || strings.EqualFold(arg1, "desativar") {
+		cfg.APIURL = ""
+		_ = saveFenixhubConfig(cfg)
+		sendLoteResponse(ctx, u, "🛑 Envio automático para o Fenixhub desativado.", nil)
+		return dispatcher.EndGroups
+	}
+
+	newURL := strings.TrimRight(arg1, "/")
+	if !strings.HasSuffix(newURL, "/upload") {
+		newURL += "/upload"
+	}
+	newPass := cfg.Password
+	if len(parts) >= 3 {
+		newPass = parts[2]
+	}
+
+	cfg.APIURL = newURL
+	cfg.Password = newPass
+	if err := saveFenixhubConfig(cfg); err != nil {
+		sendLoteResponse(ctx, u, fmt.Sprintf("❌ Erro ao salvar configuração: %s", err.Error()), nil)
+		return dispatcher.EndGroups
+	}
+
+	sendLoteResponse(ctx, u, fmt.Sprintf("✅ **Configuração Salva com Sucesso!**\n\n- **URL**: `%s`\n- **Senha**: `%s`\n\nOs próximos lotes serão enviados automaticamente para o Fenixhub.", cfg.APIURL, cfg.Password), nil)
+	return dispatcher.EndGroups
+}
+
+func colabLote(ctx *ext.Context, u *ext.Update) error {
+	chatId := u.EffectiveChat().GetID()
+	peerChatId := ctx.PeerStorage.GetPeerById(chatId)
+	if peerChatId.Type != int(storage.TypeUser) {
+		return dispatcher.EndGroups
+	}
+
+	text := ""
+	if u.EffectiveMessage != nil {
+		text = strings.TrimSpace(u.EffectiveMessage.Text)
+	}
+
+	parts := strings.Fields(text)
+	cfg := getFenixhubConfig()
+
+	if len(parts) <= 1 {
+		colabStr := cfg.DefaultColaborador
+		if colabStr == "" {
+			colabStr = "(não definido, usando nome do Telegram)"
+		}
+		msg := fmt.Sprintf("👤 **Colaborador Padrão:** `%s`\n\nPara alterar: `/colaborador <SeuNome>`", colabStr)
+		sendLoteResponse(ctx, u, msg, nil)
+		return dispatcher.EndGroups
+	}
+
+	newName := strings.TrimSpace(strings.TrimPrefix(text, parts[0]))
+	cfg.DefaultColaborador = newName
+	if err := saveFenixhubConfig(cfg); err != nil {
+		sendLoteResponse(ctx, u, fmt.Sprintf("❌ Erro ao salvar colaborador: %s", err.Error()), nil)
+		return dispatcher.EndGroups
+	}
+
+	sendLoteResponse(ctx, u, fmt.Sprintf("✅ **Colaborador padrão definido como:** `%s`\nFicará salvo permanentemente para todos os novos lotes.", newName), nil)
+	return dispatcher.EndGroups
+}
+
 func (m *command) LoadLote(dispatcher dispatcher.Dispatcher) {
 	log := m.log.Named("lote")
 	defer log.Sugar().Info("Loaded")
@@ -528,6 +1095,9 @@ func (m *command) LoadLote(dispatcher dispatcher.Dispatcher) {
 	dispatcher.AddHandler(handlers.NewCommand("cancelar", cancelarLote))
 	dispatcher.AddHandler(handlers.NewCommand("voltar", voltarLote))
 	dispatcher.AddHandler(handlers.NewCommand("audio", audioLote))
+	dispatcher.AddHandler(handlers.NewCommand("site", siteLote))
+	dispatcher.AddHandler(handlers.NewCommand("fenixhub", siteLote))
+	dispatcher.AddHandler(handlers.NewCommand("colaborador", colabLote))
 	dispatcher.AddHandler(handlers.NewCallbackQuery(filters.CallbackQuery.Prefix("lote_"), handleLoteCallbackQuery))
 }
 
@@ -578,9 +1148,43 @@ func HandleLoteMessage(ctx *ext.Context, u *ext.Update) (bool, error) {
 
 	// If it's a command, let other handlers process it
 	if strings.HasPrefix(text, "/") {
-		if state.Step == 8 && (strings.HasPrefix(text, "/temporada ") || strings.HasPrefix(text, "/episodio ")) {
+		if state.Step == 8 && (strings.HasPrefix(text, "/temporada ") || strings.HasPrefix(text, "/episodio ") || strings.HasPrefix(text, "/absoluto") || strings.HasPrefix(text, "/ep ")) {
 			if state.Type != "series" {
 				sendLoteResponse(ctx, u, "Esta opção só é válida para Séries/Animes.", nil)
+				return true, nil
+			}
+			if strings.HasPrefix(text, "/absoluto") || strings.HasPrefix(text, "/ep ") {
+				valStr := ""
+				if strings.HasPrefix(text, "/absoluto ") {
+					valStr = strings.TrimPrefix(text, "/absoluto ")
+				} else if strings.HasPrefix(text, "/ep ") {
+					valStr = strings.TrimPrefix(text, "/ep ")
+				} else if text == "/absoluto" {
+					if !state.IsAbsoluteEp {
+						activateAbsoluteEpMode(ctx, u, state)
+						return true, nil
+					}
+					sNext, eNext, _ := state.MapAbsoluteToSeasonEp(state.CurrentAbsoluteEp)
+					sendLoteResponse(ctx, u, fmt.Sprintf("🔢 Modo Episódios Absolutos ativo.\nPróximo esperado: **#%d** (Corresponde a **S%02dE%02d** no IMDb).", state.CurrentAbsoluteEp, sNext, eNext), getWaitingFilesMarkup(state))
+					return true, nil
+				}
+				valStr = strings.TrimSpace(valStr)
+				absNum, err := strconv.Atoi(valStr)
+				if err != nil || absNum < 1 {
+					sendLoteResponse(ctx, u, "Número de episódio absoluto inválido. Digite um número positivo: (Ex: `/absoluto 26`)", nil)
+					return true, nil
+				}
+				if len(state.SeriesVideos) == 0 {
+					videos, _ := fetchCinemetaSeriesVideos(state.ImdbID)
+					state.SeriesVideos = videos
+				}
+				state.IsAbsoluteEp = true
+				state.CurrentAbsoluteEp = absNum
+				state.AutoDetectEp = false
+				sNext, eNext, _ := state.MapAbsoluteToSeasonEp(absNum)
+				state.Season = sNext
+				state.CurrentEp = eNext
+				sendLoteResponse(ctx, u, fmt.Sprintf("🔢 Episódio absoluto esperado alterado para **#%d** (Corresponde a **S%02dE%02d** no IMDb).\nPróximo esperado: **S%02dE%02d**.", absNum, sNext, eNext, sNext, eNext), getWaitingFilesMarkup(state))
 				return true, nil
 			}
 			if strings.HasPrefix(text, "/temporada ") {
@@ -590,9 +1194,11 @@ func HandleLoteMessage(ctx *ext.Context, u *ext.Update) (bool, error) {
 					sendLoteResponse(ctx, u, "Temporada inválida. Digite um número positivo: (Ex: `/temporada 2`)", nil)
 					return true, nil
 				}
+				state.IsAbsoluteEp = false
 				state.Season = season
 				state.CurrentEp = 1
-				sendLoteResponse(ctx, u, fmt.Sprintf("Temporada alterada para **%d**.\nPróximo episódio esperado: **S%dE%d**.", state.Season, state.Season, state.CurrentEp), getWaitingFilesMarkup(state))
+				state.AutoDetectSeason = false
+				sendLoteResponse(ctx, u, fmt.Sprintf("Modo padrão de temporadas ativado.\nTemporada alterada para **%d**.\nPróximo episódio esperado: **S%dE%d**.", state.Season, state.Season, state.CurrentEp), getWaitingFilesMarkup(state))
 				return true, nil
 			}
 			if strings.HasPrefix(text, "/episodio ") {
@@ -602,7 +1208,17 @@ func HandleLoteMessage(ctx *ext.Context, u *ext.Update) (bool, error) {
 					sendLoteResponse(ctx, u, "Episódio inválido. Digite um número positivo: (Ex: `/episodio 5`)", nil)
 					return true, nil
 				}
+				if state.IsAbsoluteEp {
+					state.CurrentAbsoluteEp = ep
+					state.AutoDetectEp = false
+					sNext, eNext, _ := state.MapAbsoluteToSeasonEp(ep)
+					state.Season = sNext
+					state.CurrentEp = eNext
+					sendLoteResponse(ctx, u, fmt.Sprintf("Episódio absoluto atual alterado para **#%d** (Corresponde a **S%02dE%02d** no IMDb).\nPróximo episódio esperado: **S%02dE%02d**.", ep, sNext, eNext, sNext, eNext), getWaitingFilesMarkup(state))
+					return true, nil
+				}
 				state.CurrentEp = ep
+				state.AutoDetectEp = false
 				sendLoteResponse(ctx, u, fmt.Sprintf("Episódio atual alterado para **%d**.\nPróximo episódio esperado: **S%dE%d**.", state.CurrentEp, state.Season, state.CurrentEp), getWaitingFilesMarkup(state))
 				return true, nil
 			}
@@ -646,8 +1262,14 @@ func HandleLoteMessage(ctx *ext.Context, u *ext.Update) (bool, error) {
 			state.Type = "movie"
 			state.Step = 3
 			sendSearchPrompt(ctx, u, "movie")
+		} else if text == "3" {
+			state.Type = "multi_movie"
+			state.MultiMovies = make(map[string]*MultiMovieItem)
+			state.MultiMovieOrder = nil
+			state.Step = 5
+			sendAudioPrompt(ctx, u, "Franquia / Multi-Filmes", "auto", false)
 		} else {
-			sendLoteResponse(ctx, u, "Opção inválida. Por favor, responda com:\n1. Série / Anime\n2. Filme", nil)
+			sendLoteResponse(ctx, u, "Opção inválida. Por favor, responda com:\n1. 📺 Série / Anime\n2. 🎬 Filme Único\n3. 🍿 Franquia / Multi-Filmes", nil)
 		}
 		return true, nil
 
@@ -661,6 +1283,18 @@ func HandleLoteMessage(ctx *ext.Context, u *ext.Update) (bool, error) {
 			state.ImdbID = text
 			state.Title = title
 			state.SearchResults = nil
+			if state.Type == "series" && state.ImdbID != "" {
+				go func(cid string) {
+					vids, err := fetchCinemetaSeriesVideos(cid)
+					if err == nil && len(vids) > 0 {
+						state.Mutex.Lock()
+						if state.ImdbID == cid && len(state.SeriesVideos) == 0 {
+							state.SeriesVideos = vids
+						}
+						state.Mutex.Unlock()
+					}
+				}(state.ImdbID)
+			}
 			state.Step = 5
 			sendAudioPrompt(ctx, u, state.Title, state.ImdbID, false)
 		} else {
@@ -689,6 +1323,18 @@ func HandleLoteMessage(ctx *ext.Context, u *ext.Update) (bool, error) {
 			state.ImdbID = text
 			state.Title = title
 			state.SearchResults = nil
+			if state.Type == "series" && state.ImdbID != "" {
+				go func(cid string) {
+					vids, err := fetchCinemetaSeriesVideos(cid)
+					if err == nil && len(vids) > 0 {
+						state.Mutex.Lock()
+						if state.ImdbID == cid && len(state.SeriesVideos) == 0 {
+							state.SeriesVideos = vids
+						}
+						state.Mutex.Unlock()
+					}
+				}(state.ImdbID)
+			}
 			state.Step = 5
 			sendAudioPrompt(ctx, u, state.Title, state.ImdbID, false)
 			return true, nil
@@ -699,6 +1345,18 @@ func HandleLoteMessage(ctx *ext.Context, u *ext.Update) (bool, error) {
 			selected := state.SearchResults[idx-1]
 			state.ImdbID = selected.ID
 			state.Title = selected.Name
+			if state.Type == "series" && state.ImdbID != "" {
+				go func(cid string) {
+					vids, err := fetchCinemetaSeriesVideos(cid)
+					if err == nil && len(vids) > 0 {
+						state.Mutex.Lock()
+						if state.ImdbID == cid && len(state.SeriesVideos) == 0 {
+							state.SeriesVideos = vids
+						}
+						state.Mutex.Unlock()
+					}
+				}(state.ImdbID)
+			}
 			state.Step = 5
 			sendAudioPrompt(ctx, u, state.Title, state.ImdbID, false)
 			return true, nil
@@ -720,19 +1378,27 @@ func HandleLoteMessage(ctx *ext.Context, u *ext.Update) (bool, error) {
 
 	case 5: // Selecting audio
 		audioMap := map[string]string{
-			"1": "Dublado",
-			"2": "Legendado",
-			"3": "Dual Áudio",
-			"4": "Português (PT-BR)",
-			"5": "English",
+			"0":    "Auto-detectar",
+			"1":    "Dublado",
+			"2":    "Legendado",
+			"3":    "Dual Áudio",
+			"4":    "Português (PT-BR)",
+			"5":    "English",
+			"6":    "Auto-detectar",
+			"auto": "Auto-detectar",
 		}
-		audio, ok := audioMap[text]
+		audio, ok := audioMap[strings.ToLower(text)]
 		if !ok {
-			sendLoteResponse(ctx, u, "Opção inválida. Escolha de 1 a 5:\n1. Dublado\n2. Legendado\n3. Dual Áudio\n4. Português (PT-BR)\n5. English", nil)
+			sendLoteResponse(ctx, u, "Opção inválida. Escolha:\n0. 🤖 Auto-detectar\n1. Dublado\n2. Legendado\n3. Dual Áudio\n4. Português (PT-BR)\n5. English", nil)
 			return true, nil
 		}
 		oldAudio := state.Audio
 		state.Audio = audio
+		if audio == "Auto-detectar" {
+			state.AutoDetectAudio = true
+		} else {
+			state.AutoDetectAudio = false
+		}
 
 		if state.EditingAudio {
 			state.EditingAudio = false
@@ -745,18 +1411,26 @@ func HandleLoteMessage(ctx *ext.Context, u *ext.Update) (bool, error) {
 		if state.Type == "series" {
 			state.Step = 6
 			sendSeasonPrompt(ctx, u)
+		} else if state.Type == "multi_movie" {
+			state.Step = 8
+			msgStr := fmt.Sprintf("✅ **Modo Franquia / Multi-Filmes Configurado!**\n\n- **Colaborador**: %s\n- **Tipo**: Franquia / Multi-Filmes (gera múltiplos JSONs)\n- **Áudio**: %s\n\nAgora **envie os arquivos de vídeo dos filmes** (ex: Pânico 1, Pânico 2, etc.).\nO bot vai identificar cada filme e ler se é dublado ou legendado automaticamente.\n\nQuando terminar, envie `/concluido`.", state.Colaborador, state.Audio)
+			sendLoteResponse(ctx, u, msgStr, getWaitingFilesMarkup(state))
 		} else {
 			if state.MovieStreams == nil {
 				state.MovieStreams = []StreamObj{}
 			}
 			state.Step = 8
-			msgStr := fmt.Sprintf("✅ **Configurações Concluídas!**\n\n- **Colaborador**: %s\n- **Tipo**: Filme\n- **Título**: %s (%s)\n- **Áudio**: %s\n\nAgora, **envie os arquivos de vídeo** para este lote.\n\nQuando terminar, envie `/concluido`.", state.Colaborador, state.Title, state.ImdbID, state.Audio)
+			msgStr := fmt.Sprintf("✅ **Configurações Concluídas!**\n\n- **Colaborador**: %s\n- **Tipo**: Filme Único\n- **Título**: %s (%s)\n- **Áudio**: %s\n\nAgora, **envie os arquivos de vídeo** para este lote.\n\nQuando terminar, envie `/concluido`.", state.Colaborador, state.Title, state.ImdbID, state.Audio)
 			sendLoteResponse(ctx, u, msgStr, getWaitingFilesMarkup(state))
 		}
 		return true, nil
 
 	case 6: // Season
 		lower := strings.ToLower(text)
+		if lower == "absoluto" || lower == "absolutos" || lower == "ep absoluto" || lower == "ep absolutos" || lower == "episodios absolutos" || lower == "episodio absoluto" || lower == "ep abisolutos" {
+			activateAbsoluteEpMode(ctx, u, state)
+			return true, nil
+		}
 		if text == "" || lower == "pular" || lower == "skip" || lower == "auto" || lower == "deixar em branco" || lower == "em branco" || text == "-" || text == "0" {
 			state.AutoDetectSeason = true
 			state.Season = 1
@@ -776,6 +1450,37 @@ func HandleLoteMessage(ctx *ext.Context, u *ext.Update) (bool, error) {
 		return true, nil
 
 	case 7: // Start ep
+		if state.IsAbsoluteEp {
+			lower := strings.ToLower(text)
+			if text == "" || lower == "pular" || lower == "skip" || lower == "auto" || lower == "deixar em branco" || lower == "em branco" || text == "-" || text == "0" {
+				state.AutoDetectEp = true
+				state.CurrentAbsoluteEp = 1
+				sNext, eNext, _ := state.MapAbsoluteToSeasonEp(1)
+				state.Season = sNext
+				state.CurrentEp = eNext
+				state.SeriesStreams = make(map[string]map[string][]StreamObj)
+				state.Step = 8
+				msgStr := fmt.Sprintf("✅ **Configurações Concluídas!**\n\n- **Colaborador**: %s\n- **Tipo**: Série (Episódios Absolutos)\n- **Título**: %s (%s)\n- **Áudio**: %s\n- **Episódio Inicial**: Automático (detectado do arquivo)\n\nAgora, **envie os arquivos de vídeo**.\nQuando terminar, envie `/concluido`.", state.Colaborador, state.Title, state.ImdbID, state.Audio)
+				sendLoteResponse(ctx, u, msgStr, getWaitingFilesMarkup(state))
+				return true, nil
+			}
+			absNum, err := strconv.Atoi(text)
+			if err != nil || absNum < 1 {
+				sendLoteResponse(ctx, u, "Episódio absoluto inválido. Digite um número positivo (ou clique abaixo para detectar automaticamente):", getSkipAbsoluteEpMarkup())
+				return true, nil
+			}
+			state.CurrentAbsoluteEp = absNum
+			state.AutoDetectEp = false
+			sNext, eNext, _ := state.MapAbsoluteToSeasonEp(absNum)
+			state.Season = sNext
+			state.CurrentEp = eNext
+			state.SeriesStreams = make(map[string]map[string][]StreamObj)
+			state.Step = 8
+			msgStr := fmt.Sprintf("✅ **Configurações Concluídas!**\n\n- **Colaborador**: %s\n- **Tipo**: Série (Episódios Absolutos)\n- **Título**: %s (%s)\n- **Áudio**: %s\n- **Episódio Absoluto Inicial**: #%d (S%02dE%02d no IMDb)\n\nAgora, **envie os arquivos de vídeo em ordem**.\nQuando terminar, envie `/concluido`.", state.Colaborador, state.Title, state.ImdbID, state.Audio, state.CurrentAbsoluteEp, sNext, eNext)
+			sendLoteResponse(ctx, u, msgStr, getWaitingFilesMarkup(state))
+			return true, nil
+		}
+
 		lower := strings.ToLower(text)
 		if text == "" || lower == "pular" || lower == "skip" || lower == "auto" || lower == "deixar em branco" || lower == "em branco" || text == "-" || text == "0" {
 			state.AutoDetectEp = true
@@ -820,50 +1525,101 @@ func HandleLoteMessage(ctx *ext.Context, u *ext.Update) (bool, error) {
 			return true, nil
 		}
 
+		caption := ""
+		if u.EffectiveMessage != nil {
+			caption = u.EffectiveMessage.Text
+		}
+
 		quality := detectQuality(u.EffectiveMessage.Media, fileName)
-		streamName := fmt.Sprintf("%s\n%s", state.Audio, quality)
+		detectedAudio := DetectAudio(fileName, caption)
+		audioToUse := state.Audio
+		if detectedAudio != "" {
+			audioToUse = detectedAudio
+		} else if audioToUse == "" || audioToUse == "Auto-detectar" {
+			audioToUse = "Dublado"
+		}
+
+		audioTag := audioToUse
+		if detectedAudio != "" {
+			audioTag = fmt.Sprintf("%s (detectado)", detectedAudio)
+		}
+
+		streamName := fmt.Sprintf("%s\n%s", audioToUse, quality)
 		streamObj := StreamObj{
 			URL:         link,
 			Name:        streamName,
 			Colaborador: state.Colaborador,
 		}
 
+		if state.Type == "multi_movie" {
+			movieID, movieTitle, movieYear, err := findMovieForBatch(fileName, caption)
+			if err != nil {
+				sendLoteResponse(ctx, u, fmt.Sprintf("⚠️ Arquivo recebido: **%s**\nPorém não consegui identificar o filme no Cinemeta: %s.\n\nEnvie o ID IMDb (ex: `tt0117560`) para vincular este arquivo.", fileName, err.Error()), getWaitingFilesMarkup(state))
+				return true, nil
+			}
+
+			if state.MultiMovies == nil {
+				state.MultiMovies = make(map[string]*MultiMovieItem)
+			}
+			item, exists := state.MultiMovies[movieID]
+			if !exists {
+				item = &MultiMovieItem{
+					ImdbID:  movieID,
+					Title:   movieTitle,
+					Year:    movieYear,
+					Streams: []StreamObj{},
+				}
+				state.MultiMovies[movieID] = item
+				state.MultiMovieOrder = append(state.MultiMovieOrder, movieID)
+			}
+			item.Streams = append(item.Streams, streamObj)
+
+			totalMovies := len(state.MultiMovieOrder)
+			totalStreams := 0
+			for _, m := range state.MultiMovies {
+				totalStreams += len(m.Streams)
+			}
+
+			yearStr := ""
+			if movieYear != "" {
+				yearStr = fmt.Sprintf(" (%s)", movieYear)
+			}
+			msg := fmt.Sprintf("🍿 **Filme Adicionado ao Lote!**\n- **Título**: %s%s (`%s`)\n- **Áudio**: %s\n- **Qualidade**: %s\n- **Arquivo**: `%s`\n- **URL**: `%s`\n\n📊 **Progresso do Lote:**\n- Total de filmes: **%d**\n- Total de links/streams: **%d**\n\nEnvie o próximo filme (ex: Pânico 2) ou envie `/concluido` para gerar os JSONs.", movieTitle, yearStr, movieID, audioTag, quality, fileName, link, totalMovies, totalStreams)
+			sendLoteResponse(ctx, u, msg, getWaitingFilesMarkup(state))
+			return true, nil
+		}
+
 		if state.Type == "movie" {
 			state.MovieStreams = append(state.MovieStreams, streamObj)
-			sendLoteResponse(ctx, u, fmt.Sprintf("🎬 Link de filme adicionado!\n- **Nome**: %s\n- **Qualidade**: %s\n- **URL**: %s\n\nEnvie outro arquivo ou clique em **Concluir Lote**.", fileName, quality, link), getWaitingFilesMarkup(state))
+			sendLoteResponse(ctx, u, fmt.Sprintf("🎬 Link de filme adicionado!\n- **Nome**: %s\n- **Áudio**: %s\n- **Qualidade**: %s\n- **URL**: %s\n\nEnvie outro arquivo ou clique em **Concluir Lote**.", fileName, audioTag, quality, link), getWaitingFilesMarkup(state))
+		} else if state.IsAbsoluteEp {
+			season, ep, absNum, epTitle := determineBatchAbsoluteEp(state, fileName, caption)
+
+			seasonStr := strconv.Itoa(season)
+			epStr := strconv.Itoa(ep)
+
+			if state.SeriesStreams == nil {
+				state.SeriesStreams = make(map[string]map[string][]StreamObj)
+			}
+			if state.SeriesStreams[seasonStr] == nil {
+				state.SeriesStreams[seasonStr] = make(map[string][]StreamObj)
+			}
+			state.SeriesStreams[seasonStr][epStr] = append(state.SeriesStreams[seasonStr][epStr], streamObj)
+
+			state.CurrentAbsoluteEp = absNum + 1
+			nextAbs := state.CurrentAbsoluteEp
+			nextS, nextE, _ := state.MapAbsoluteToSeasonEp(nextAbs)
+			state.Season = nextS
+			state.CurrentEp = nextE
+
+			titleLine := ""
+			if epTitle != "" {
+				titleLine = fmt.Sprintf("\n- **Título IMDb**: %s", epTitle)
+			}
+
+			sendLoteResponse(ctx, u, fmt.Sprintf("📺 **S%02dE%02d** (Ep. Absoluto #%d) adicionado!\n- **Temporada**: %d\n- **Episódio**: %d\n- **Ep. Absoluto**: %d%s\n- **Áudio**: %s\n- **Nome**: %s\n- **Qualidade**: %s\n- **URL**: %s\n\nPróximo esperado: **#%d (S%02dE%02d)**.\nEnvie outro arquivo ou clique em **Concluir Lote**.", season, ep, absNum, season, ep, absNum, titleLine, audioTag, fileName, quality, link, nextAbs, nextS, nextE), getWaitingFilesMarkup(state))
 		} else {
-			season := state.Season
-			ep := state.CurrentEp
-
-			caption := ""
-			if u.EffectiveMessage != nil {
-				caption = u.EffectiveMessage.Text
-			}
-
-			if state.AutoDetectSeason || state.AutoDetectEp {
-				detSeason, detEp, isChapter := DetectSeasonAndEpisode(fileName, caption)
-				if isChapter {
-					// Chapter exception: Force season 1, ignore multiple seasons
-					season = 1
-					if detEp > 0 {
-						ep = detEp
-					}
-				} else {
-					if state.AutoDetectSeason && detSeason > 0 {
-						season = detSeason
-					}
-					if detEp > 0 {
-						ep = detEp
-					}
-				}
-			}
-
-			if season < 1 {
-				season = 1
-			}
-			if ep < 1 {
-				ep = 1
-			}
+			season, ep := determineBatchSeasonAndEp(state, fileName, caption)
 
 			seasonStr := strconv.Itoa(season)
 			epStr := strconv.Itoa(ep)
@@ -878,7 +1634,7 @@ func HandleLoteMessage(ctx *ext.Context, u *ext.Update) (bool, error) {
 
 			state.Season = season
 			state.CurrentEp = ep + 1
-			sendLoteResponse(ctx, u, fmt.Sprintf("📺 **S%02dE%02d** adicionado!\n- **Temporada**: %d\n- **Episódio**: %d\n- **Nome**: %s\n- **Qualidade**: %s\n- **URL**: %s\n\nPróximo esperado: S%02dE%02d.\nEnvie outro arquivo ou clique em **Concluir Lote**.", season, ep, season, ep, fileName, quality, link, state.Season, state.CurrentEp), getWaitingFilesMarkup(state))
+			sendLoteResponse(ctx, u, fmt.Sprintf("📺 **S%02dE%02d** adicionado!\n- **Temporada**: %d\n- **Episódio**: %d\n- **Áudio**: %s\n- **Nome**: %s\n- **Qualidade**: %s\n- **URL**: %s\n\nPróximo esperado: S%02dE%02d.\nEnvie outro arquivo ou clique em **Concluir Lote**.", season, ep, season, ep, audioTag, fileName, quality, link, state.Season, state.CurrentEp), getWaitingFilesMarkup(state))
 		}
 		return true, nil
 	}
@@ -899,15 +1655,31 @@ func startLote(ctx *ext.Context, u *ext.Update) error {
 	}
 
 	colab := extractColaborador(u)
+	text := ""
+	if u.EffectiveMessage != nil {
+		text = strings.ToLower(u.EffectiveMessage.Text)
+	}
+
+	isMulti := strings.Contains(text, "franquia") || strings.Contains(text, "saga") || strings.Contains(text, "multi") || strings.Contains(text, "colecao") || strings.Contains(text, "coleção")
 
 	loteMutex.Lock()
-	loteStates[chatId] = &LoteState{
+	state := &LoteState{
 		Step:        2,
 		Colaborador: colab,
 	}
+	if isMulti {
+		state.Type = "multi_movie"
+		state.MultiMovies = make(map[string]*MultiMovieItem)
+		state.Step = 5
+	}
+	loteStates[chatId] = state
 	loteMutex.Unlock()
 
-	sendTypePrompt(ctx, u)
+	if isMulti {
+		sendAudioPrompt(ctx, u, "Franquia / Multi-Filmes", "auto", false)
+	} else {
+		sendTypePrompt(ctx, u)
+	}
 	return dispatcher.EndGroups
 }
 
@@ -928,6 +1700,74 @@ func concluirLoteHelper(ctx *ext.Context, u *ext.Update, chatId int64) error {
 
 	if state.Step < 8 {
 		sendLoteResponse(ctx, u, "Você não concluiu as configurações do lote. Responda às perguntas anteriores ou envie `/cancelar`.", nil)
+		return dispatcher.EndGroups
+	}
+
+	cfg := getFenixhubConfig()
+	upd := uploader.NewUploader(ctx.Raw)
+	peer := ctx.PeerStorage.GetInputPeerById(chatId)
+	if peer.Zero() {
+		peer = &tg.InputPeerUser{UserID: chatId}
+	}
+
+	if state.Type == "multi_movie" {
+		if len(state.MultiMovies) == 0 {
+			sendLoteResponse(ctx, u, "Nenhum filme foi adicionado neste lote. Envie arquivos de vídeo antes de concluir.", nil)
+			return dispatcher.EndGroups
+		}
+
+		totalMovies := len(state.MultiMovieOrder)
+		sendLoteResponse(ctx, u, fmt.Sprintf("📦 **Finalizando Lote com %d filme(s)...**\nGerando JSONs individuais e enviando...", totalMovies), nil)
+
+		var summaryLines []string
+		for idx, movieID := range state.MultiMovieOrder {
+			item := state.MultiMovies[movieID]
+			movieJSONMap := map[string]interface{}{
+				"id":          item.ImdbID,
+				"type":        "movie",
+				"streams":     item.Streams,
+				"colaborador": state.Colaborador,
+			}
+
+			jsonBytes, err := json.MarshalIndent(movieJSONMap, "", "    ")
+			if err != nil {
+				summaryLines = append(summaryLines, fmt.Sprintf("%d. ❌ **%s** (`%s`): erro ao gerar JSON", idx+1, item.Title, item.ImdbID))
+				continue
+			}
+			jsonStr := string(jsonBytes)
+			fileName := fmt.Sprintf("%s.json", item.ImdbID)
+
+			// Send file document to Telegram
+			f, uploadErr := upd.FromBytes(ctx, fileName, jsonBytes)
+			if uploadErr == nil {
+				mediaOption := message.UploadedDocument(f).MIME("application/json").Filename(fileName)
+				_, _ = ctx.Sender.To(peer).Media(ctx, mediaOption)
+			}
+
+			// Upload to Fenixhub API
+			statusUpload := ""
+			if cfg.APIURL != "" {
+				uploadErr := uploadToFenixFlix(cfg.APIURL, item.ImdbID, jsonStr, cfg.Password)
+				if uploadErr != nil {
+					statusUpload = fmt.Sprintf("❌ Erro site: %s", uploadErr.Error())
+				} else {
+					statusUpload = "✅ Publicado no Fenixhub!"
+				}
+			}
+
+			line := fmt.Sprintf("%d. **%s (%s)** (`%s`) - %d stream(s)", idx+1, item.Title, item.Year, item.ImdbID, len(item.Streams))
+			if statusUpload != "" {
+				line += fmt.Sprintf("\n   ↳ %s", statusUpload)
+			}
+			summaryLines = append(summaryLines, line)
+		}
+
+		msg := fmt.Sprintf("🎉 **Lote Multi-Filmes Concluído com Sucesso!**\n\nForam gerados **%d JSONs** individuais:\n\n%s", totalMovies, strings.Join(summaryLines, "\n\n"))
+		sendLoteResponse(ctx, u, msg, nil)
+
+		loteMutex.Lock()
+		delete(loteStates, chatId)
+		loteMutex.Unlock()
 		return dispatcher.EndGroups
 	}
 
@@ -959,16 +1799,11 @@ func concluirLoteHelper(ctx *ext.Context, u *ext.Update, chatId int64) error {
 	sendLoteResponse(ctx, u, replyMsg, nil)
 
 	// Upload and send JSON file
-	upd := uploader.NewUploader(ctx.Raw)
 	fileName := fmt.Sprintf("%s.json", state.ImdbID)
 	f, uploadErr := upd.FromBytes(ctx, fileName, jsonBytes)
 	if uploadErr != nil {
 		utils.Logger.Sugar().Warnf("Failed to upload JSON file to Telegram: %v", uploadErr)
 	} else {
-		peer := ctx.PeerStorage.GetInputPeerById(chatId)
-		if peer.Zero() {
-			peer = &tg.InputPeerUser{UserID: chatId}
-		}
 		mediaOption := message.UploadedDocument(f).MIME("application/json").Filename(fileName)
 		_, sendMediaErr := ctx.Sender.To(peer).Media(ctx, mediaOption)
 		if sendMediaErr != nil {
@@ -976,13 +1811,13 @@ func concluirLoteHelper(ctx *ext.Context, u *ext.Update, chatId int64) error {
 		}
 	}
 
-	if config.ValueOf.FenixFlixAPIURL != "" {
-		sendLoteResponse(ctx, u, "📤 Enviando lote automaticamente para o banco de dados do FenixFlix...", nil)
-		err := uploadToFenixFlix(config.ValueOf.FenixFlixAPIURL, state.ImdbID, jsonStr, config.ValueOf.FenixFlixPassword)
+	if cfg.APIURL != "" {
+		sendLoteResponse(ctx, u, fmt.Sprintf("📤 Enviando lote para o Fenixhub (%s)...", cfg.APIURL), nil)
+		err := uploadToFenixFlix(cfg.APIURL, state.ImdbID, jsonStr, cfg.Password)
 		if err != nil {
-			sendLoteResponse(ctx, u, fmt.Sprintf("❌ Erro ao enviar para o FenixFlix: %s", err.Error()), nil)
+			sendLoteResponse(ctx, u, fmt.Sprintf("❌ Erro ao enviar para o Fenixhub: %s", err.Error()), nil)
 		} else {
-			sendLoteResponse(ctx, u, "✅ Lote enviado para o FenixFlix com sucesso!", nil)
+			sendLoteResponse(ctx, u, "✅ Lote enviado para o Fenixhub com sucesso!", nil)
 		}
 	}
 
@@ -1118,6 +1953,14 @@ func handleLoteCallbackQuery(ctx *ext.Context, u *ext.Update) error {
 			state.Step = 3
 			sendSearchPrompt(ctx, u, "movie")
 		}
+	case data == "lote_type_multi_movie":
+		if state.Step == 2 {
+			state.Type = "multi_movie"
+			state.MultiMovies = make(map[string]*MultiMovieItem)
+			state.MultiMovieOrder = nil
+			state.Step = 5
+			sendAudioPrompt(ctx, u, "Franquia / Multi-Filmes", "auto", false)
+		}
 	case data == "lote_back_to_type":
 		state.Step = 2
 		sendTypePrompt(ctx, u)
@@ -1152,7 +1995,15 @@ func handleLoteCallbackQuery(ctx *ext.Context, u *ext.Update) error {
 			if state.Type == "series" {
 				if len(state.SeriesStreams) == 0 {
 					state.Step = 7
-					sendEpPrompt(ctx, u)
+					if state.IsAbsoluteEp {
+						uniqueSeasons := make(map[int]bool)
+						for _, v := range state.SeriesVideos {
+							uniqueSeasons[v.Season] = true
+						}
+						sendAbsoluteEpPrompt(ctx, u, state, len(uniqueSeasons), len(state.SeriesVideos))
+					} else {
+						sendEpPrompt(ctx, u)
+					}
 				} else {
 					sendLoteResponse(ctx, u, "Já existem arquivos adicionados. Para alterar o áudio, clique em **🔊 Alterar Áudio**.", getWaitingFilesMarkup(state))
 				}
@@ -1181,6 +2032,18 @@ func handleLoteCallbackQuery(ctx *ext.Context, u *ext.Update) error {
 			if found {
 				state.ImdbID = selected.ID
 				state.Title = selected.Name
+				if state.Type == "series" && state.ImdbID != "" {
+					go func(cid string) {
+						vids, err := fetchCinemetaSeriesVideos(cid)
+						if err == nil && len(vids) > 0 {
+							state.Mutex.Lock()
+							if state.ImdbID == cid && len(state.SeriesVideos) == 0 {
+								state.SeriesVideos = vids
+							}
+							state.Mutex.Unlock()
+						}
+					}(state.ImdbID)
+				}
 				state.Step = 5
 				sendAudioPrompt(ctx, u, state.Title, state.ImdbID, false)
 			}
@@ -1190,6 +2053,11 @@ func handleLoteCallbackQuery(ctx *ext.Context, u *ext.Update) error {
 			audio := strings.TrimPrefix(data, "lote_audio_")
 			oldAudio := state.Audio
 			state.Audio = audio
+			if audio == "Auto-detectar" {
+				state.AutoDetectAudio = true
+			} else {
+				state.AutoDetectAudio = false
+			}
 
 			if state.EditingAudio {
 				state.EditingAudio = false
@@ -1202,14 +2070,22 @@ func handleLoteCallbackQuery(ctx *ext.Context, u *ext.Update) error {
 			if state.Type == "series" {
 				state.Step = 6
 				sendSeasonPrompt(ctx, u)
+			} else if state.Type == "multi_movie" {
+				state.Step = 8
+				msgStr := fmt.Sprintf("✅ **Modo Franquia / Multi-Filmes Configurado!**\n\n- **Colaborador**: %s\n- **Tipo**: Franquia / Multi-Filmes\n- **Áudio**: %s\n\nAgora **envie os arquivos de vídeo dos filmes** (ex: Pânico 1, Pânico 2, etc.).\nO bot vai identificar cada filme e ler se é dublado ou legendado automaticamente.\n\nQuando terminar, envie `/concluido`.", state.Colaborador, state.Audio)
+				sendLoteResponse(ctx, u, msgStr, getWaitingFilesMarkup(state))
 			} else {
 				if state.MovieStreams == nil {
 					state.MovieStreams = []StreamObj{}
 				}
 				state.Step = 8
-				msgStr := fmt.Sprintf("✅ **Configurações Concluídas!**\n\n- **Colaborador**: %s\n- **Tipo**: Filme\n- **Título**: %s (%s)\n- **Áudio**: %s\n\nAgora, **envie os arquivos de vídeo** para este lote.\n\nQuando terminar, envie `/concluido`.", state.Colaborador, state.Title, state.ImdbID, state.Audio)
+				msgStr := fmt.Sprintf("✅ **Configurações Concluídas!**\n\n- **Colaborador**: %s\n- **Tipo**: Filme Único\n- **Título**: %s (%s)\n- **Áudio**: %s\n\nAgora, **envie os arquivos de vídeo** para este lote.\n\nQuando terminar, envie `/concluido`.", state.Colaborador, state.Title, state.ImdbID, state.Audio)
 				sendLoteResponse(ctx, u, msgStr, getWaitingFilesMarkup(state))
 			}
+		}
+	case data == "lote_absolute_ep":
+		if state.Step == 6 {
+			activateAbsoluteEpMode(ctx, u, state)
 		}
 	case data == "lote_skip_season":
 		if state.Step == 6 {
@@ -1217,6 +2093,18 @@ func handleLoteCallbackQuery(ctx *ext.Context, u *ext.Update) error {
 			state.Season = 1
 			state.Step = 7
 			sendEpPrompt(ctx, u)
+		}
+	case data == "lote_skip_abs_ep":
+		if state.Step == 7 && state.IsAbsoluteEp {
+			state.AutoDetectEp = true
+			state.CurrentAbsoluteEp = 1
+			sNext, eNext, _ := state.MapAbsoluteToSeasonEp(1)
+			state.Season = sNext
+			state.CurrentEp = eNext
+			state.SeriesStreams = make(map[string]map[string][]StreamObj)
+			state.Step = 8
+			msgStr := fmt.Sprintf("✅ **Configurações Concluídas!**\n\n- **Colaborador**: %s\n- **Tipo**: Série (Episódios Absolutos)\n- **Título**: %s (%s)\n- **Áudio**: %s\n- **Episódio Inicial**: Automático (detectado do arquivo)\n\nAgora, **envie os arquivos de vídeo**.\nQuando terminar, envie `/concluido`.", state.Colaborador, state.Title, state.ImdbID, state.Audio)
+			sendLoteResponse(ctx, u, msgStr, getWaitingFilesMarkup(state))
 		}
 	case data == "lote_skip_ep":
 		if state.Step == 7 {
@@ -1238,21 +2126,53 @@ func handleLoteCallbackQuery(ctx *ext.Context, u *ext.Update) error {
 	case data == "lote_inc_season":
 		state.Season++
 		state.CurrentEp = 1
+		state.AutoDetectSeason = false
 		sendLoteResponse(ctx, u, fmt.Sprintf("Temporada alterada para **%d**.\nPróximo episódio esperado: **S%dE%d**.", state.Season, state.Season, state.CurrentEp), getWaitingFilesMarkup(state))
 	case data == "lote_dec_season":
 		if state.Season > 1 {
 			state.Season--
 			state.CurrentEp = 1
+			state.AutoDetectSeason = false
 			sendLoteResponse(ctx, u, fmt.Sprintf("Temporada alterada para **%d**.\nPróximo episódio esperado: **S%dE%d**.", state.Season, state.Season, state.CurrentEp), getWaitingFilesMarkup(state))
 		}
 	case data == "lote_inc_ep":
 		state.CurrentEp++
+		state.AutoDetectEp = false
 		sendLoteResponse(ctx, u, fmt.Sprintf("Próximo episódio esperado alterado para **%d**.\nEsperado: **S%dE%d**.", state.CurrentEp, state.Season, state.CurrentEp), getWaitingFilesMarkup(state))
 	case data == "lote_dec_ep":
 		if state.CurrentEp > 1 {
 			state.CurrentEp--
+			state.AutoDetectEp = false
 			sendLoteResponse(ctx, u, fmt.Sprintf("Próximo episódio esperado alterado para **%d**.\nEsperado: **S%dE%d**.", state.CurrentEp, state.Season, state.CurrentEp), getWaitingFilesMarkup(state))
 		}
+	case data == "lote_inc_abs_ep":
+		state.CurrentAbsoluteEp++
+		state.AutoDetectEp = false
+		sNext, eNext, _ := state.MapAbsoluteToSeasonEp(state.CurrentAbsoluteEp)
+		state.Season = sNext
+		state.CurrentEp = eNext
+		sendLoteResponse(ctx, u, fmt.Sprintf("Próximo episódio absoluto alterado para **#%d**.\nEsperado: **S%02dE%02d** no IMDb.", state.CurrentAbsoluteEp, sNext, eNext), getWaitingFilesMarkup(state))
+	case data == "lote_dec_abs_ep":
+		if state.CurrentAbsoluteEp > 1 {
+			state.CurrentAbsoluteEp--
+			state.AutoDetectEp = false
+			sNext, eNext, _ := state.MapAbsoluteToSeasonEp(state.CurrentAbsoluteEp)
+			state.Season = sNext
+			state.CurrentEp = eNext
+			sendLoteResponse(ctx, u, fmt.Sprintf("Próximo episódio absoluto alterado para **#%d**.\nEsperado: **S%02dE%02d** no IMDb.", state.CurrentAbsoluteEp, sNext, eNext), getWaitingFilesMarkup(state))
+		}
+	case data == "lote_info_abs":
+		sNext, eNext, t := state.MapAbsoluteToSeasonEp(state.CurrentAbsoluteEp)
+		msg := fmt.Sprintf("Episódio #%d corresponde a S%02dE%02d no IMDb", state.CurrentAbsoluteEp, sNext, eNext)
+		if t != "" {
+			msg += ": " + t
+		}
+		ctx.AnswerCallback(&tg.MessagesSetBotCallbackAnswerRequest{
+			Alert:   true,
+			QueryID: query.QueryID,
+			Message: msg,
+		})
+		return nil
 	}
 
 	return nil
@@ -1268,8 +2188,16 @@ func sendTypePrompt(ctx *ext.Context, u *ext.Update) {
 						Data: []byte("lote_type_series"),
 					},
 					&tg.KeyboardButtonCallback{
-						Text: "🎬 Filme",
+						Text: "🎬 Filme Único",
 						Data: []byte("lote_type_movie"),
+					},
+				},
+			},
+			{
+				Buttons: []tg.KeyboardButtonClass{
+					&tg.KeyboardButtonCallback{
+						Text: "🍿 Franquia / Multi-Filmes",
+						Data: []byte("lote_type_multi_movie"),
 					},
 				},
 			},
@@ -1283,7 +2211,7 @@ func sendTypePrompt(ctx *ext.Context, u *ext.Update) {
 			},
 		},
 	}
-	sendLoteResponse(ctx, u, "Qual é o tipo de conteúdo?", markup)
+	sendLoteResponse(ctx, u, "Qual é o tipo de conteúdo do lote?\n\n1. 📺 **Série / Anime**\n2. 🎬 **Filme Único** (1 filme)\n3. 🍿 **Modo Franquia / Multi-Filmes** (ex: Pânico 1, Pânico 2 - gera múltiplos JSONs)", markup)
 }
 
 func sendAudioPrompt(ctx *ext.Context, u *ext.Update, title, imdbID string, isEditing bool) {
@@ -1307,6 +2235,11 @@ func sendAudioPrompt(ctx *ext.Context, u *ext.Update, title, imdbID string, isEd
 		Rows: []tg.KeyboardButtonRow{
 			{
 				Buttons: []tg.KeyboardButtonClass{
+					&tg.KeyboardButtonCallback{Text: "🤖 Auto-detectar (do arquivo/legenda)", Data: []byte("lote_audio_Auto-detectar")},
+				},
+			},
+			{
+				Buttons: []tg.KeyboardButtonClass{
 					&tg.KeyboardButtonCallback{Text: "Dublado", Data: []byte("lote_audio_Dublado")},
 					&tg.KeyboardButtonCallback{Text: "Legendado", Data: []byte("lote_audio_Legendado")},
 				},
@@ -1326,7 +2259,7 @@ func sendAudioPrompt(ctx *ext.Context, u *ext.Update, title, imdbID string, isEd
 		},
 	}
 
-	promptText := fmt.Sprintf("Encontrado: **%s** (`%s`)\n\nEscolha o idioma/áudio nos botões abaixo:", title, imdbID)
+	promptText := fmt.Sprintf("Configurando áudio para: **%s** (`%s`)\n\nEscolha o idioma/áudio ou selecione **Auto-detectar**:", title, imdbID)
 	if isEditing {
 		promptText = fmt.Sprintf("Alterando áudio para: **%s** (`%s`)\n\nEscolha o novo idioma/áudio nos botões abaixo:", title, imdbID)
 	}
@@ -1501,6 +2434,103 @@ func fetchCinemetaDetails(contentType, imdbID string) (string, error) {
 	return result.Meta.Name, nil
 }
 
+func activateAbsoluteEpMode(ctx *ext.Context, u *ext.Update, state *LoteState) error {
+	if len(state.SeriesVideos) == 0 {
+		videos, err := fetchCinemetaSeriesVideos(state.ImdbID)
+		if err != nil || len(videos) == 0 {
+			utils.Logger.Sugar().Warnf("Failed to fetch Cinemeta series videos for %s: %v", state.ImdbID, err)
+		} else {
+			state.SeriesVideos = videos
+		}
+	}
+
+	uniqueSeasons := make(map[int]bool)
+	for _, v := range state.SeriesVideos {
+		uniqueSeasons[v.Season] = true
+	}
+	numSeasons := len(uniqueSeasons)
+	totalEps := len(state.SeriesVideos)
+
+	state.IsAbsoluteEp = true
+	state.Step = 7
+	return sendAbsoluteEpPrompt(ctx, u, state, numSeasons, totalEps)
+}
+
+func fetchCinemetaSeriesVideos(imdbID string) ([]CinemetaVideo, error) {
+	apiURL := fmt.Sprintf("https://v3-cinemeta.strem.io/meta/series/%s.json", imdbID)
+
+	client := &http.Client{}
+	req, err := http.NewRequest("GET", apiURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("HTTP %s", resp.Status)
+	}
+
+	var result struct {
+		Meta struct {
+			Videos []struct {
+				Season  int    `json:"season"`
+				Episode int    `json:"episode"`
+				Number  int    `json:"number"`
+				Name    string `json:"name"`
+			} `json:"videos"`
+		} `json:"meta"`
+	}
+
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		return nil, err
+	}
+
+	type seKey struct {
+		s int
+		e int
+	}
+	seen := make(map[seKey]bool)
+	var list []CinemetaVideo
+
+	for _, v := range result.Meta.Videos {
+		if v.Season <= 0 {
+			continue
+		}
+		ep := v.Episode
+		if ep == 0 {
+			ep = v.Number
+		}
+		if ep <= 0 {
+			continue
+		}
+		k := seKey{s: v.Season, e: ep}
+		if seen[k] {
+			continue
+		}
+		seen[k] = true
+		list = append(list, CinemetaVideo{
+			Season:  v.Season,
+			Episode: ep,
+			Title:   v.Name,
+		})
+	}
+
+	sort.Slice(list, func(i, j int) bool {
+		if list[i].Season != list[j].Season {
+			return list[i].Season < list[j].Season
+		}
+		return list[i].Episode < list[j].Episode
+	})
+
+	return list, nil
+}
+
 func uploadToFenixFlix(apiURL, imdbID, jsonContent, password string) error {
 	var b bytes.Buffer
 	w := multipart.NewWriter(&b)
@@ -1538,15 +2568,22 @@ func uploadToFenixFlix(apiURL, imdbID, jsonContent, password string) error {
 		return err
 	}
 	req.Header.Set("Content-Type", w.FormDataContentType())
+	if password != "" {
+		req.Header.Set("x-admin-password", password)
+		req.Header.Set("x-ajudante-password", password)
+		req.Header.Set("x-colaborador-password", password)
+	}
 
-	client := &http.Client{}
+	client := &http.Client{
+		Timeout: 90 * time.Second,
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode != http.StatusOK {
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		bodyBytes, _ := io.ReadAll(resp.Body)
 		return fmt.Errorf("server returned status %s: %s", resp.Status, string(bodyBytes))
 	}
