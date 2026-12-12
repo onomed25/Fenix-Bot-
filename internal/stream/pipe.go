@@ -11,6 +11,7 @@ import (
 
 	"github.com/celestix/gotgproto"
 	"github.com/gotd/td/tg"
+	"github.com/gotd/td/tgerr"
 	"go.uber.org/zap"
 )
 
@@ -39,8 +40,9 @@ type StreamPipe struct {
 	log    *zap.Logger
 
 	// tg connection
-	client   *gotgproto.Client
-	location tg.InputFileLocationClass
+	client    *gotgproto.Client
+	location  tg.InputFileLocationClass
+	fetchFunc func(ctx context.Context, offset int64) ([]byte, error)
 
 	// range stuff
 	start      int64
@@ -90,6 +92,7 @@ func NewStreamPipe(
 		totalBytes: totalBytes,
 		blockQueue: make(chan []byte, config.ValueOf.StreamBufferCount),
 	}
+	p.fetchFunc = p.downloadBlock
 
 	// start prefetching in background
 	go p.prefetch()
@@ -100,12 +103,14 @@ func NewStreamPipe(
 // Read implements io.Reader
 func (p *StreamPipe) Read(buf []byte) (n int, err error) {
 	if p.bytesRead >= p.totalBytes {
-		p.log.Sugar().Debug("EOF (bytesread == contentLength)")
+		p.log.Debug("EOF (bytesread == contentLength)")
+		p.currentBlock = nil
 		return 0, io.EOF
 	}
 
 	// need a new block?
 	if p.blockOffset >= int64(len(p.currentBlock)) {
+		p.currentBlock = nil
 		select {
 		case block, ok := <-p.blockQueue:
 			if !ok {
@@ -121,12 +126,68 @@ func (p *StreamPipe) Read(buf []byte) (n int, err error) {
 		}
 	}
 
-	// copy available data
-	n = copy(buf, p.currentBlock[p.blockOffset:])
+	// copy available data clamped to totalBytes
+	chunk := p.currentBlock[p.blockOffset:]
+	if remaining := p.totalBytes - p.bytesRead; int64(len(chunk)) > remaining {
+		chunk = chunk[:remaining]
+	}
+	n = copy(buf, chunk)
 	p.blockOffset += int64(n)
 	p.bytesRead += int64(n)
+	if p.blockOffset >= int64(len(p.currentBlock)) {
+		p.currentBlock = nil
+	}
 
 	return n, nil
+}
+
+// WriteTo implements io.WriterTo, writing prefetched blocks directly to w
+// without an intermediate 32KB copy buffer.
+func (p *StreamPipe) WriteTo(w io.Writer) (int64, error) {
+	var written int64
+	for p.bytesRead < p.totalBytes {
+		if p.blockOffset >= int64(len(p.currentBlock)) {
+			p.currentBlock = nil
+			select {
+			case block, ok := <-p.blockQueue:
+				if !ok {
+					if p.bytesRead >= p.totalBytes {
+						return written, nil
+					}
+					return written, ErrPipeDrained
+				}
+				p.currentBlock = block
+				p.blockOffset = 0
+			case <-p.ctx.Done():
+				return written, p.ctx.Err()
+			}
+		}
+
+		chunk := p.currentBlock[p.blockOffset:]
+		if remaining := p.totalBytes - p.bytesRead; int64(len(chunk)) > remaining {
+			chunk = chunk[:remaining]
+		}
+		if len(chunk) == 0 {
+			p.currentBlock = nil
+			continue
+		}
+
+		n, err := w.Write(chunk)
+		p.blockOffset += int64(n)
+		p.bytesRead += int64(n)
+		written += int64(n)
+		if p.blockOffset >= int64(len(p.currentBlock)) {
+			p.currentBlock = nil
+		}
+		if err != nil {
+			return written, err
+		}
+		if n < len(chunk) {
+			return written, io.ErrShortWrite
+		}
+	}
+	p.currentBlock = nil
+	return written, nil
 }
 
 // Close implements io.Closer.
@@ -241,23 +302,35 @@ func (p *StreamPipe) prefetch() {
 	}
 }
 
-// downloadBlockWithRetry fetches a block with exponential backoff retry.
+// downloadBlockWithRetry fetches a block with exponential backoff and FLOOD_WAIT awareness.
 func (p *StreamPipe) downloadBlockWithRetry(offset int64) ([]byte, error) {
 	var lastErr error
 
-	// TODO: make configurable later
 	backoff := 100 * time.Millisecond   // initial backoff = 100ms
 	const maxBackoff = 15 * time.Second // max backoff = 15s
 
-	for attempt := 0; attempt < config.ValueOf.StreamMaxRetries; attempt++ {
+	maxRetries := config.ValueOf.StreamMaxRetries
+	if maxRetries <= 0 {
+		maxRetries = 3
+	}
+	timeoutSec := config.ValueOf.StreamTimeoutSec
+	if timeoutSec <= 0 {
+		timeoutSec = 30
+	}
+	fetch := p.fetchFunc
+	if fetch == nil {
+		fetch = p.downloadBlock
+	}
+
+	for attempt := 0; attempt < maxRetries; attempt++ {
 		// check context before each attempt
 		if p.ctx.Err() != nil {
 			return nil, p.ctx.Err()
 		}
 
-		ctx, cancel := context.WithTimeout(p.ctx, time.Duration(config.ValueOf.StreamTimeoutSec)*time.Second)
+		ctx, cancel := context.WithTimeout(p.ctx, time.Duration(timeoutSec)*time.Second)
 		data, err := utils.TimeFuncWithResult(p.log, "downloadBlock", func() ([]byte, error) {
-			return p.downloadBlock(ctx, offset)
+			return fetch(ctx, offset)
 		})
 		cancel()
 
@@ -272,15 +345,29 @@ func (p *StreamPipe) downloadBlockWithRetry(offset int64) ([]byte, error) {
 			return nil, p.ctx.Err()
 		}
 
-		// exponential backoff
-		select {
-		case <-time.After(backoff):
+		// no point sleeping after the final attempt
+		if attempt == maxRetries-1 {
+			break
+		}
+
+		waitDur := backoff
+		if floodDur, isFlood := tgerr.AsFloodWait(err); isFlood {
+			waitDur = floodDur + 100*time.Millisecond
+			if waitDur > maxBackoff {
+				return nil, fmt.Errorf("%w: %v", ErrMaxRetriesExceeded, lastErr)
+			}
+		} else {
 			backoff *= 2
-			// making sure backoff doesn't grow indefinitely in case of persistent failures
 			if backoff > maxBackoff {
 				backoff = maxBackoff
 			}
+		}
+
+		timer := time.NewTimer(waitDur)
+		select {
+		case <-timer.C:
 		case <-p.ctx.Done():
+			timer.Stop()
 			return nil, p.ctx.Err()
 		}
 	}
@@ -290,7 +377,7 @@ func (p *StreamPipe) downloadBlockWithRetry(offset int64) ([]byte, error) {
 
 // downloadBlock fetches a single block from Telegram.
 func (p *StreamPipe) downloadBlock(ctx context.Context, offset int64) ([]byte, error) {
-	p.log.Sugar().Debugf("Downloading block at offset %d (block size: %d)", offset, p.blockSize)
+	p.log.Debug("Downloading block", zap.Int64("offset", offset), zap.Int64("blockSize", p.blockSize))
 	res, err := p.client.API().UploadGetFile(ctx, &tg.UploadGetFileRequest{
 		Offset:   offset,
 		Limit:    int(p.blockSize),

@@ -3,7 +3,7 @@ package types
 import (
 	"crypto/md5"
 	"encoding/hex"
-	"reflect"
+	"io"
 	"strconv"
 
 	"github.com/gotd/td/tg"
@@ -26,19 +26,11 @@ type HashableFileStruct struct {
 
 func (f *HashableFileStruct) Pack() string {
 	hasher := md5.New()
-	val := reflect.ValueOf(*f)
-	for i := 0; i < val.NumField(); i++ {
-		field := val.Field(i)
-
-		var fieldValue []byte
-		switch field.Kind() {
-		case reflect.String:
-			fieldValue = []byte(field.String())
-		case reflect.Int64:
-			fieldValue = []byte(strconv.FormatInt(field.Int(), 10))
-		}
-
-		hasher.Write(fieldValue)
-	}
-	return hex.EncodeToString(hasher.Sum(nil))
+	var numBuf [24]byte
+	_, _ = io.WriteString(hasher, f.FileName)
+	_, _ = hasher.Write(strconv.AppendInt(numBuf[:0], f.FileSize, 10))
+	_, _ = io.WriteString(hasher, f.MimeType)
+	_, _ = hasher.Write(strconv.AppendInt(numBuf[:0], f.FileID, 10))
+	var sum [md5.Size]byte
+	return hex.EncodeToString(hasher.Sum(sum[:0]))
 }

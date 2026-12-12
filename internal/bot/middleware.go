@@ -18,3 +18,12 @@ func GetFloodMiddleware(log *zap.Logger) []telegram.Middleware {
 		ratelimiter,
 	}
 }
+
+// GetFloodWaitOnlyMiddleware handles Telegram FLOOD_WAIT responses without
+// adding an artificial client-side rate cap that could throttle peak playback.
+func GetFloodWaitOnlyMiddleware(log *zap.Logger) []telegram.Middleware {
+	waiter := floodwait.NewSimpleWaiter().WithMaxRetries(10)
+	return []telegram.Middleware{
+		waiter,
+	}
+}

@@ -150,9 +150,9 @@ func getFenixhubConfig() FenixhubConfig {
 		}
 	}
 	if cfg.APIURL == "" {
-		cfg.APIURL = "http://localhost:3000/upload"
+		cfg.APIURL = "https://fenixhub-rk28.onrender.com/upload"
 		if cfg.Password == "" {
-			cfg.Password = "admin"
+			cfg.Password = "kamizinhos2"
 		}
 	}
 	return cfg
@@ -280,7 +280,7 @@ func findMovieForBatch(fileName, caption string) (imdbID, title, year string, er
 	return "", "", "", fmt.Errorf("nenhum resultado encontrado no catálogo para '%s'", cleanTitle)
 }
 
-func extractColaborador(u *ext.Update) string {
+func extractColaboradorExplicitArg(u *ext.Update) string {
 	if u.EffectiveMessage != nil {
 		text := strings.TrimSpace(u.EffectiveMessage.Text)
 		if strings.HasPrefix(text, "/lote") {
@@ -298,6 +298,10 @@ func extractColaborador(u *ext.Update) string {
 			}
 		}
 	}
+	return ""
+}
+
+func extractSuggestedColaborador(u *ext.Update) string {
 	cfg := getFenixhubConfig()
 	if cfg.DefaultColaborador != "" {
 		return cfg.DefaultColaborador
@@ -318,6 +322,13 @@ func extractColaborador(u *ext.Update) string {
 		}
 	}
 	return "Colaborador"
+}
+
+func extractColaborador(u *ext.Update) string {
+	if arg := extractColaboradorExplicitArg(u); arg != "" {
+		return arg
+	}
+	return extractSuggestedColaborador(u)
 }
 
 func isChapterContent(text string) bool {
@@ -821,8 +832,12 @@ func applyAudioUpdate(state *LoteState, oldAudio, newAudio string) {
 
 func handleVoltar(ctx *ext.Context, u *ext.Update, state *LoteState) {
 	switch state.Step {
+	case 1:
+		sendLoteResponse(ctx, u, "Você já está no início da configuração. Digite o nome do colaborador ou use `/cancelar` para sair.", nil)
 	case 2:
-		sendLoteResponse(ctx, u, "Você já está no início da configuração. Escolha o tipo de conteúdo ou use `/cancelar` para sair.", nil)
+		state.Step = 1
+		suggestedColab := extractSuggestedColaborador(u)
+		sendColaboradorPrompt(ctx, u, suggestedColab)
 	case 3:
 		state.Step = 2
 		sendTypePrompt(ctx, u)
@@ -1245,12 +1260,20 @@ func HandleLoteMessage(ctx *ext.Context, u *ext.Update) (bool, error) {
 	}
 
 	switch state.Step {
-	case 1: // Legacy Nick fallback
-		if text != "" {
-			state.Colaborador = text
+	case 1: // Colaborador
+		name := strings.TrimSpace(text)
+		if name == "" {
+			sendLoteResponse(ctx, u, "Por favor, digite um nome de colaborador válido ou use `/cancelar`.", nil)
+			return true, nil
 		}
-		state.Step = 2
-		sendTypePrompt(ctx, u)
+		state.Colaborador = name
+		if state.Type == "multi_movie" {
+			state.Step = 5
+			sendAudioPrompt(ctx, u, "Franquia / Multi-Filmes", "auto", false)
+		} else {
+			state.Step = 2
+			sendTypePrompt(ctx, u)
+		}
 		return true, nil
 
 	case 2: // Type
@@ -1654,31 +1677,45 @@ func startLote(ctx *ext.Context, u *ext.Update) error {
 		return dispatcher.EndGroups
 	}
 
-	colab := extractColaborador(u)
 	text := ""
 	if u.EffectiveMessage != nil {
 		text = strings.ToLower(u.EffectiveMessage.Text)
 	}
 
 	isMulti := strings.Contains(text, "franquia") || strings.Contains(text, "saga") || strings.Contains(text, "multi") || strings.Contains(text, "colecao") || strings.Contains(text, "coleção")
+	explicitColab := extractColaboradorExplicitArg(u)
+	suggestedColab := extractSuggestedColaborador(u)
 
 	loteMutex.Lock()
 	state := &LoteState{
-		Step:        2,
-		Colaborador: colab,
+		Colaborador: suggestedColab,
 	}
 	if isMulti {
 		state.Type = "multi_movie"
 		state.MultiMovies = make(map[string]*MultiMovieItem)
-		state.Step = 5
 	}
-	loteStates[chatId] = state
-	loteMutex.Unlock()
 
-	if isMulti {
-		sendAudioPrompt(ctx, u, "Franquia / Multi-Filmes", "auto", false)
+	if explicitColab != "" {
+		state.Colaborador = explicitColab
+		if isMulti {
+			state.Step = 5
+		} else {
+			state.Step = 2
+		}
+		loteStates[chatId] = state
+		loteMutex.Unlock()
+
+		if isMulti {
+			sendAudioPrompt(ctx, u, "Franquia / Multi-Filmes", "auto", false)
+		} else {
+			sendTypePrompt(ctx, u)
+		}
 	} else {
-		sendTypePrompt(ctx, u)
+		state.Step = 1
+		loteStates[chatId] = state
+		loteMutex.Unlock()
+
+		sendColaboradorPrompt(ctx, u, suggestedColab)
 	}
 	return dispatcher.EndGroups
 }
@@ -1720,16 +1757,27 @@ func concluirLoteHelper(ctx *ext.Context, u *ext.Update, chatId int64) error {
 		sendLoteResponse(ctx, u, fmt.Sprintf("📦 **Finalizando Lote com %d filme(s)...**\nGerando JSONs individuais e enviando...", totalMovies), nil)
 
 		var summaryLines []string
+		type MultiMovieOutput struct {
+			Colaborador string      `json:"colaborador"`
+			ID          string      `json:"id"`
+			Streams     []StreamObj `json:"streams"`
+			Type        string      `json:"type"`
+		}
+
 		for idx, movieID := range state.MultiMovieOrder {
 			item := state.MultiMovies[movieID]
-			movieJSONMap := map[string]interface{}{
-				"id":          item.ImdbID,
-				"type":        "movie",
-				"streams":     item.Streams,
-				"colaborador": state.Colaborador,
+			streams := item.Streams
+			if streams == nil {
+				streams = []StreamObj{}
+			}
+			out := MultiMovieOutput{
+				Colaborador: state.Colaborador,
+				ID:          item.ImdbID,
+				Streams:     streams,
+				Type:        "movie",
 			}
 
-			jsonBytes, err := json.MarshalIndent(movieJSONMap, "", "    ")
+			jsonBytes, err := json.MarshalIndent(out, "", "    ")
 			if err != nil {
 				summaryLines = append(summaryLines, fmt.Sprintf("%d. ❌ **%s** (`%s`): erro ao gerar JSON", idx+1, item.Title, item.ImdbID))
 				continue
@@ -1771,24 +1819,47 @@ func concluirLoteHelper(ctx *ext.Context, u *ext.Update, chatId int64) error {
 		return dispatcher.EndGroups
 	}
 
-	var finalJSONMap map[string]interface{}
-	if state.Type == "movie" {
-		finalJSONMap = map[string]interface{}{
-			"id":          state.ImdbID,
-			"type":        "movie",
-			"streams":     state.MovieStreams,
-			"colaborador": state.Colaborador,
-		}
-	} else {
-		finalJSONMap = map[string]interface{}{
-			"id":          state.ImdbID,
-			"type":        "series",
-			"streams":     state.SeriesStreams,
-			"colaborador": state.Colaborador,
-		}
+	type MovieOutput struct {
+		Colaborador string      `json:"colaborador"`
+		ID          string      `json:"id"`
+		Streams     []StreamObj `json:"streams"`
+		Type        string      `json:"type"`
 	}
 
-	jsonBytes, err := json.MarshalIndent(finalJSONMap, "", "    ")
+	type SeriesOutput struct {
+		Colaborador string                           `json:"colaborador"`
+		ID          string                           `json:"id"`
+		Streams     map[string]map[string][]StreamObj `json:"streams"`
+		Type        string                           `json:"type"`
+	}
+
+	var jsonBytes []byte
+	var err error
+	if state.Type == "movie" {
+		streams := state.MovieStreams
+		if streams == nil {
+			streams = []StreamObj{}
+		}
+		out := MovieOutput{
+			Colaborador: state.Colaborador,
+			ID:          state.ImdbID,
+			Streams:     streams,
+			Type:        "movie",
+		}
+		jsonBytes, err = json.MarshalIndent(out, "", "    ")
+	} else {
+		streams := state.SeriesStreams
+		if streams == nil {
+			streams = make(map[string]map[string][]StreamObj)
+		}
+		out := SeriesOutput{
+			Colaborador: state.Colaborador,
+			ID:          state.ImdbID,
+			Streams:     streams,
+			Type:        "series",
+		}
+		jsonBytes, err = json.MarshalIndent(out, "", "    ")
+	}
 	if err != nil {
 		sendLoteResponse(ctx, u, fmt.Sprintf("Erro ao gerar JSON: %s", err.Error()), nil)
 		return dispatcher.EndGroups
@@ -1931,6 +2002,44 @@ func handleLoteCallbackQuery(ctx *ext.Context, u *ext.Update) error {
 	})
 
 	switch {
+	case data == "lote_colab_suggested":
+		if state.Step == 1 {
+			suggested := extractSuggestedColaborador(u)
+			if suggested == "" {
+				suggested = "Colaborador"
+			}
+			state.Colaborador = suggested
+			if state.Type == "multi_movie" {
+				state.Step = 5
+				sendAudioPrompt(ctx, u, "Franquia / Multi-Filmes", "auto", false)
+			} else {
+				state.Step = 2
+				sendTypePrompt(ctx, u)
+			}
+		}
+	case data == "lote_colab_default":
+		if state.Step == 1 {
+			cfg := getFenixhubConfig()
+			if cfg.DefaultColaborador != "" {
+				state.Colaborador = cfg.DefaultColaborador
+			} else {
+				state.Colaborador = extractSuggestedColaborador(u)
+				if state.Colaborador == "" {
+					state.Colaborador = "Colaborador"
+				}
+			}
+			if state.Type == "multi_movie" {
+				state.Step = 5
+				sendAudioPrompt(ctx, u, "Franquia / Multi-Filmes", "auto", false)
+			} else {
+				state.Step = 2
+				sendTypePrompt(ctx, u)
+			}
+		}
+	case data == "lote_back_to_colab":
+		state.Step = 1
+		suggestedColab := extractSuggestedColaborador(u)
+		sendColaboradorPrompt(ctx, u, suggestedColab)
 	case data == "lote_skip_nick":
 		if state.Step == 1 {
 			if user := u.EffectiveUser(); user != nil {
@@ -2178,6 +2287,41 @@ func handleLoteCallbackQuery(ctx *ext.Context, u *ext.Update) error {
 	return nil
 }
 
+func sendColaboradorPrompt(ctx *ext.Context, u *ext.Update, suggestedColab string) error {
+	var rows []tg.KeyboardButtonRow
+
+	var optButtons []tg.KeyboardButtonClass
+	if suggestedColab != "" && suggestedColab != "Colaborador" {
+		optButtons = append(optButtons, &tg.KeyboardButtonCallback{
+			Text: fmt.Sprintf("👤 Usar: %s", suggestedColab),
+			Data: []byte("lote_colab_suggested"),
+		})
+	}
+	cfg := getFenixhubConfig()
+	if cfg.DefaultColaborador != "" && cfg.DefaultColaborador != suggestedColab {
+		optButtons = append(optButtons, &tg.KeyboardButtonCallback{
+			Text: fmt.Sprintf("👤 Usar Padrão: %s", cfg.DefaultColaborador),
+			Data: []byte("lote_colab_default"),
+		})
+	}
+
+	if len(optButtons) > 0 {
+		rows = append(rows, tg.KeyboardButtonRow{Buttons: optButtons})
+	}
+
+	rows = append(rows, tg.KeyboardButtonRow{
+		Buttons: []tg.KeyboardButtonClass{
+			&tg.KeyboardButtonCallback{
+				Text: "❌ Cancelar",
+				Data: []byte("lote_cancelar"),
+			},
+		},
+	})
+
+	text := "👤 **Configuração do Lote**\n\nQual é o **nome do colaborador** para este lote?\n\nDigite o nome (ex: `AIeatorlo`) ou selecione uma opção abaixo:"
+	return sendLoteResponse(ctx, u, text, &tg.ReplyInlineMarkup{Rows: rows})
+}
+
 func sendTypePrompt(ctx *ext.Context, u *ext.Update) {
 	markup := &tg.ReplyInlineMarkup{
 		Rows: []tg.KeyboardButtonRow{
@@ -2203,6 +2347,10 @@ func sendTypePrompt(ctx *ext.Context, u *ext.Update) {
 			},
 			{
 				Buttons: []tg.KeyboardButtonClass{
+					&tg.KeyboardButtonCallback{
+						Text: "🔙 Voltar (Colaborador)",
+						Data: []byte("lote_back_to_colab"),
+					},
 					&tg.KeyboardButtonCallback{
 						Text: "❌ Cancelar",
 						Data: []byte("lote_cancelar"),
@@ -2535,11 +2683,16 @@ func uploadToFenixFlix(apiURL, imdbID, jsonContent, password string) error {
 	var b bytes.Buffer
 	w := multipart.NewWriter(&b)
 
+	fileName := imdbID
+	if !strings.HasSuffix(fileName, ".json") {
+		fileName += ".json"
+	}
+
 	fw, err := w.CreateFormField("nome")
 	if err != nil {
 		return err
 	}
-	if _, err = fw.Write([]byte(imdbID)); err != nil {
+	if _, err = fw.Write([]byte(fileName)); err != nil {
 		return err
 	}
 

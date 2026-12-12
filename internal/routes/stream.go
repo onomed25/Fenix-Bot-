@@ -23,6 +23,7 @@ func (e *allRoutes) LoadHome(r *Route) {
 	log = e.log.Named("Stream")
 	defer log.Info("Loaded stream route")
 	r.Engine.GET("/stream/:messageID", getStreamRoute)
+	r.Engine.HEAD("/stream/:messageID", getStreamRoute)
 }
 
 func getStreamRoute(ctx *gin.Context) {
@@ -43,6 +44,10 @@ func getStreamRoute(ctx *gin.Context) {
 	}
 
 	worker := bot.GetNextWorker()
+	if worker == nil {
+		http.Error(w, "Bot is starting up, please retry shortly", http.StatusServiceUnavailable)
+		return
+	}
 
 	file, err := utils.TimeFuncWithResult(log, "FileFromMessage", func() (*types.File, error) {
 		return utils.FileFromMessage(ctx, worker.Client, messageID)
@@ -104,7 +109,7 @@ func getStreamRoute(ctx *gin.Context) {
 		start = ranges[0].Start
 		end = ranges[0].End
 		ctx.Header("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, file.FileSize))
-		log.Info("Content-Range", zap.Int64("start", start), zap.Int64("end", end), zap.Int64("fileSize", file.FileSize))
+		log.Debug("Content-Range", zap.Int64("start", start), zap.Int64("end", end), zap.Int64("fileSize", file.FileSize))
 		w.WriteHeader(http.StatusPartialContent)
 	}
 
@@ -133,7 +138,9 @@ func getStreamRoute(ctx *gin.Context) {
 			return
 		}
 		defer pipe.Close()
-		if _, err := io.CopyN(w, pipe, contentLength); err != nil {
+		// io.Copy uses StreamPipe.WriteTo directly (zero 32KB intermediate copy)
+		// while StreamPipe enforces the exact contentLength byte boundary.
+		if _, err := io.Copy(w, pipe); err != nil {
 			if !utils.IsClientDisconnectError(err) {
 				log.Error("Error while copying stream", zap.Error(err))
 			}

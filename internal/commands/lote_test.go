@@ -3,6 +3,8 @@ package commands
 import (
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"strings"
 	"testing"
@@ -1305,5 +1307,166 @@ func TestMultiMovieBatchGroupingAndJSON(t *testing.T) {
 		t.Errorf("Movie 2 expected Legendado audio, got %q", s2[0].Name)
 	}
 }
+
+func TestMovieJSONFormatExact(t *testing.T) {
+	state := &LoteState{
+		Colaborador: "AIeatorlo",
+		Type:        "movie",
+		ImdbID:      "tt5786508",
+		MovieStreams: []StreamObj{
+			{
+				URL:         "/stream/65363?hash=addfb5a60573c8b23049592d&d=true",
+				Name:        "Português (PT-BR)\n1080p",
+				Colaborador: "AIeatorlo",
+			},
+		},
+	}
+
+	type MovieOutput struct {
+		Colaborador string      `json:"colaborador"`
+		ID          string      `json:"id"`
+		Streams     []StreamObj `json:"streams"`
+		Type        string      `json:"type"`
+	}
+
+	out := MovieOutput{
+		Colaborador: state.Colaborador,
+		ID:          state.ImdbID,
+		Streams:     state.MovieStreams,
+		Type:        "movie",
+	}
+
+	b, err := json.MarshalIndent(out, "", "    ")
+	if err != nil {
+		t.Fatalf("Failed to marshal: %v", err)
+	}
+
+	jsonStr := string(b)
+	if !strings.Contains(jsonStr, `"colaborador": "AIeatorlo"`) {
+		t.Errorf("Missing colaborador: %s", jsonStr)
+	}
+	if !strings.Contains(jsonStr, `"id": "tt5786508"`) {
+		t.Errorf("Missing id: %s", jsonStr)
+	}
+	if !strings.Contains(jsonStr, `"type": "movie"`) {
+		t.Errorf("Missing type: %s", jsonStr)
+	}
+	if !strings.Contains(jsonStr, `"url": "/stream/65363?hash=addfb5a60573c8b23049592d\u0026d=true"`) && !strings.Contains(jsonStr, `"url": "/stream/65363?hash=addfb5a60573c8b23049592d&d=true"`) {
+		t.Errorf("Missing stream url: %s", jsonStr)
+	}
+}
+
+func TestSeriesJSONFormatExact(t *testing.T) {
+	state := &LoteState{
+		Colaborador: "AIeatorlo",
+		Type:        "series",
+		ImdbID:      "tt0088631",
+		SeriesStreams: map[string]map[string][]StreamObj{
+			"1": {
+				"1": []StreamObj{
+					{
+						URL:         "/stream/65232?hash=9bea49d9bab2dbbdc2f27d87&d=true",
+						Name:        "Dublado\n1080p",
+						Colaborador: "AIeatorlo",
+					},
+				},
+				"2": []StreamObj{
+					{
+						URL:         "/stream/65233?hash=bb30cf9998c78691dfa7c2a3&d=true",
+						Name:        "Dublado\n1080p",
+						Colaborador: "AIeatorlo",
+					},
+				},
+			},
+		},
+	}
+
+	type SeriesOutput struct {
+		Colaborador string                           `json:"colaborador"`
+		ID          string                           `json:"id"`
+		Streams     map[string]map[string][]StreamObj `json:"streams"`
+		Type        string                           `json:"type"`
+	}
+
+	out := SeriesOutput{
+		Colaborador: state.Colaborador,
+		ID:          state.ImdbID,
+		Streams:     state.SeriesStreams,
+		Type:        "series",
+	}
+
+	b, err := json.MarshalIndent(out, "", "    ")
+	if err != nil {
+		t.Fatalf("Failed to marshal series: %v", err)
+	}
+	jsonStr := string(b)
+	if !strings.Contains(jsonStr, `"colaborador": "AIeatorlo"`) {
+		t.Errorf("Missing colaborador: %s", jsonStr)
+	}
+	if !strings.Contains(jsonStr, `"id": "tt0088631"`) {
+		t.Errorf("Missing id: %s", jsonStr)
+	}
+	if !strings.Contains(jsonStr, `"type": "series"`) {
+		t.Errorf("Missing type: %s", jsonStr)
+	}
+}
+
+func TestUploadToFenixFlixMock(t *testing.T) {
+	var receivedNome, receivedConteudo, receivedSenha, receivedHeader string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		err := r.ParseMultipartForm(10 << 20)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		receivedNome = r.FormValue("nome")
+		receivedConteudo = r.FormValue("conteudo")
+		receivedSenha = r.FormValue("senha")
+		receivedHeader = r.Header.Get("x-admin-password")
+
+		w.WriteHeader(http.StatusCreated)
+		w.Write([]byte(`{"mensagem":"JSON publicado com sucesso!"}`))
+	}))
+	defer server.Close()
+
+	payload := `{"colaborador":"AIeatorlo","id":"tt5786508","type":"movie","streams":[]}`
+	err := uploadToFenixFlix(server.URL, "tt5786508", payload, "kamizinhos2")
+	if err != nil {
+		t.Fatalf("uploadToFenixFlix failed: %v", err)
+	}
+
+	if receivedNome != "tt5786508.json" {
+		t.Errorf("expected nome tt5786508.json, got %q", receivedNome)
+	}
+	if receivedSenha != "kamizinhos2" {
+		t.Errorf("expected senha kamizinhos2, got %q", receivedSenha)
+	}
+	if receivedHeader != "kamizinhos2" {
+		t.Errorf("expected header kamizinhos2, got %q", receivedHeader)
+	}
+	if receivedConteudo != payload {
+		t.Errorf("expected conteudo %s, got %q", payload, receivedConteudo)
+	}
+}
+
+func TestUploadToFenixFlixLive(t *testing.T) {
+	payload := `{
+		"colaborador": "AIeatorlo",
+		"id": "tt0000003",
+		"type": "movie",
+		"streams": [
+			{
+				"url": "/stream/65363?hash=test1234&d=true",
+				"name": "Português (PT-BR)\n1080p",
+				"colaborador": "AIeatorlo"
+			}
+		]
+	}`
+	err := uploadToFenixFlix("https://fenixhub.fenixhub.online/upload", "tt0000003", payload, "kamizinhos2")
+	if err != nil {
+		t.Fatalf("Live upload failed: %v", err)
+	}
+}
+
 
 

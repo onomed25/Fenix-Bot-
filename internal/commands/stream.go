@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"EverythingSuckz/fsb/config"
+	"EverythingSuckz/fsb/internal/autopost"
 	"EverythingSuckz/fsb/internal/utils"
 
 	"github.com/celestix/gotgproto/dispatcher"
@@ -42,104 +43,100 @@ func supportedMediaFilter(m *types.Message) (bool, error) {
 
 func sendLink(ctx *ext.Context, u *ext.Update) error {
 	chatId := u.EffectiveChat().GetID()
+	// Ingested userbot files land in LOG_CHANNEL. Process them there before the
+	// legacy copy-to-chat behaviour so their media ID can become a stream URL.
+	if chatId == config.ValueOf.LogChannelID && config.ValueOf.AutoIngestEnabled && u.EffectiveMessage != nil {
+		if err := HandleAutoIngestMessage(ctx, u); err != nil {
+			utils.Logger.Sugar().Errorf("Automatic FenixFlix ingest failed for message %d: %v", u.EffectiveMessage.ID, err)
+		}
+		return dispatcher.EndGroups
+	}
+	// A user upload is stored in LOG_CHANNEL by the existing flow. Extra source
+	// groups can also be monitored through AUTO_POST_SOURCE_CHATS.
+	sourceChatID := ""
+	if chatId == config.ValueOf.LogChannelID {
+		sourceChatID = autopost.ChannelChatID(config.ValueOf.LogChannelID)
+	} else if configuredSource, ok := autopost.SourceChatID(config.ValueOf.AutoPostSourceChats, chatId); ok {
+		sourceChatID = configuredSource
+	}
+	if sourceChatID != "" {
+		if u.EffectiveMessage == nil || config.ValueOf.AutoPostTargetChat == "" {
+			return dispatcher.EndGroups
+		}
+		if err := autopost.CopyMedia(
+			config.ValueOf.BotToken,
+			config.ValueOf.AutoPostTargetChat,
+			sourceChatID,
+			u.EffectiveMessage.ID,
+			config.ValueOf.AutoPostSilent,
+		); err != nil {
+			utils.Logger.Sugar().Errorf("Automatic publishing failed for channel message %d: %v", u.EffectiveMessage.ID, err)
+		} else {
+			utils.Logger.Sugar().Infof("Automatically published channel message %d", u.EffectiveMessage.ID)
+		}
+		return dispatcher.EndGroups
+	}
 	peerChatId := ctx.PeerStorage.GetPeerById(chatId)
-
-	isChannel := peerChatId.Type == int(storage.TypeChannel) || chatId == config.ValueOf.LogChannelID
-	isUser := peerChatId.Type == int(storage.TypeUser)
-
-	if !isUser && !isChannel {
+	if peerChatId.Type != int(storage.TypeUser) {
 		return dispatcher.EndGroups
 	}
 
-	if isUser {
-		handled, err := HandleLoteMessage(ctx, u)
-		if err != nil {
-			utils.Logger.Sugar().Error(err)
-			ctx.Reply(u, ext.ReplyTextString(fmt.Sprintf("Error - %s", err.Error())), nil)
-			return dispatcher.EndGroups
-		}
-		if handled {
-			return dispatcher.EndGroups
-		}
-
-		if len(config.ValueOf.AllowedUsers) != 0 && !utils.Contains(config.ValueOf.AllowedUsers, chatId) {
-			ctx.Reply(u, ext.ReplyTextString("You are not allowed to use this bot."), nil)
-			return dispatcher.EndGroups
-		}
-	} else if isChannel {
-		// Se for canal, processa se for o canal de log configurado (ou se LogChannelID não estiver restrito)
-		if config.ValueOf.LogChannelID != 0 && chatId != config.ValueOf.LogChannelID {
-			return dispatcher.EndGroups
-		}
+	handled, err := HandleLoteMessage(ctx, u)
+	if err != nil {
+		utils.Logger.Sugar().Error(err)
+		ctx.Reply(u, ext.ReplyTextString(fmt.Sprintf("Error - %s", err.Error())), nil)
+		return dispatcher.EndGroups
+	}
+	if handled {
+		return dispatcher.EndGroups
 	}
 
 	if config.ValueOf.DisableLink {
 		return dispatcher.EndGroups
 	}
 
+	if len(config.ValueOf.AllowedUsers) != 0 && !utils.Contains(config.ValueOf.AllowedUsers, chatId) {
+		ctx.Reply(u, ext.ReplyTextString("You are not allowed to use this bot."), nil)
+		return dispatcher.EndGroups
+	}
 	supported, err := supportedMediaFilter(u.EffectiveMessage)
 	if err != nil {
 		return err
 	}
 	if !supported {
-		if isUser {
-			ctx.Reply(u, ext.ReplyTextString("Sorry, this message type is unsupported."), nil)
-		}
+		ctx.Reply(u, ext.ReplyTextString("Sorry, this message type is unsupported."), nil)
 		return dispatcher.EndGroups
 	}
-
-	var messageID int
-	var doc tg.MessageMediaClass
-
-	if isChannel && (config.ValueOf.LogChannelID == 0 || chatId == config.ValueOf.LogChannelID) {
-		// Mensagem já está dentro do canal de backup: usa o ID e Media diretos sem precisar encaminhar
-		messageID = u.EffectiveMessage.ID
-		doc = u.EffectiveMessage.Media
-	} else {
-		update, err := utils.ForwardMessages(ctx, chatId, config.ValueOf.LogChannelID, u.EffectiveMessage.ID)
-		if err != nil {
-			utils.Logger.Sugar().Error(err)
-			if isUser {
-				ctx.Reply(u, ext.ReplyTextString(fmt.Sprintf("Error - %s", err.Error())), nil)
-			}
-			return dispatcher.EndGroups
-		}
-		if len(update.Updates) < 2 {
-			if isUser {
-				ctx.Reply(u, ext.ReplyTextString("Error - unexpected update structure from Telegram"), nil)
-			}
-			return dispatcher.EndGroups
-		}
-		msgIDUpdate, ok := update.Updates[0].(*tg.UpdateMessageID)
-		if !ok {
-			if isUser {
-				ctx.Reply(u, ext.ReplyTextString("Error - unexpected update type"), nil)
-			}
-			return dispatcher.EndGroups
-		}
-		messageID = msgIDUpdate.ID
-		newMsg, ok := update.Updates[1].(*tg.UpdateNewChannelMessage)
-		if !ok {
-			if isUser {
-				ctx.Reply(u, ext.ReplyTextString("Error - unexpected channel message update"), nil)
-			}
-			return dispatcher.EndGroups
-		}
-		msg, ok := newMsg.Message.(*tg.Message)
-		if !ok {
-			if isUser {
-				ctx.Reply(u, ext.ReplyTextString("Error - unexpected message type"), nil)
-			}
-			return dispatcher.EndGroups
-		}
-		doc = msg.Media
+	update, err := utils.ForwardMessages(ctx, chatId, config.ValueOf.LogChannelID, u.EffectiveMessage.ID)
+	if err != nil {
+		utils.Logger.Sugar().Error(err)
+		ctx.Reply(u, ext.ReplyTextString(fmt.Sprintf("Error - %s", err.Error())), nil)
+		return dispatcher.EndGroups
 	}
-
+	if len(update.Updates) < 2 {
+		ctx.Reply(u, ext.ReplyTextString("Error - unexpected update structure from Telegram"), nil)
+		return dispatcher.EndGroups
+	}
+	msgIDUpdate, ok := update.Updates[0].(*tg.UpdateMessageID)
+	if !ok {
+		ctx.Reply(u, ext.ReplyTextString("Error - unexpected update type"), nil)
+		return dispatcher.EndGroups
+	}
+	messageID := msgIDUpdate.ID
+	newMsg, ok := update.Updates[1].(*tg.UpdateNewChannelMessage)
+	if !ok {
+		ctx.Reply(u, ext.ReplyTextString("Error - unexpected channel message update"), nil)
+		return dispatcher.EndGroups
+	}
+	msg, ok := newMsg.Message.(*tg.Message)
+	if !ok {
+		ctx.Reply(u, ext.ReplyTextString("Error - unexpected message type"), nil)
+		return dispatcher.EndGroups
+	}
+	doc := msg.Media
 	file, err := utils.FileFromMedia(doc)
 	if err != nil {
-		if isUser {
-			ctx.Reply(u, ext.ReplyTextString(fmt.Sprintf("Error - %s", err.Error())), nil)
-		}
+		ctx.Reply(u, ext.ReplyTextString(fmt.Sprintf("Error - %s", err.Error())), nil)
 		return dispatcher.EndGroups
 	}
 	fullHash := utils.PackFile(

@@ -2,8 +2,11 @@ package main
 
 import (
 	"EverythingSuckz/fsb/config"
+	"crypto/tls"
 	"fmt"
+	"net/http"
 	"os"
+	"runtime"
 
 	"github.com/spf13/cobra"
 )
@@ -21,6 +24,17 @@ var rootCmd = &cobra.Command{
 }
 
 func init() {
+	// Disable HTTP/2 globally to prevent http2configureTransports segfault
+	// on AMD EPYC 256-CPU hosts (Shard Cloud / Square Cloud).
+	http.DefaultTransport = &http.Transport{
+		DisableKeepAlives: false,
+		TLSNextProto:      make(map[string]func(authority string, c *tls.Conn) http.RoundTripper),
+		TLSClientConfig:   &tls.Config{},
+	}
+
+	if runtime.NumCPU() > 4 {
+		runtime.GOMAXPROCS(2)
+	}
 	config.SetFlagsFromConfig(runCmd)
 	config.SetFlagsFromConfig(rootCmd)
 	rootCmd.AddCommand(runCmd)

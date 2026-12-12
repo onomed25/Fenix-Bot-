@@ -5,14 +5,13 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/celestix/gotgproto"
 	"github.com/celestix/gotgproto/sessionMaker"
-	"github.com/glebarez/sqlite"
 	"github.com/gotd/td/tg"
 	"go.uber.org/zap"
 )
@@ -46,10 +45,12 @@ func (w *BotWorkers) Init(log *zap.Logger) {
 }
 
 func (w *BotWorkers) AddDefaultClient(client *gotgproto.Client, self *tg.User) {
+	w.mut.Lock()
+	defer w.mut.Unlock()
 	if w.Bots == nil {
 		w.Bots = make([]*Worker, 0)
 	}
-	w.incStarting()
+	w.starting++
 	w.Bots = append(w.Bots, &Worker{
 		Client: client,
 		ID:     w.starting,
@@ -59,32 +60,38 @@ func (w *BotWorkers) AddDefaultClient(client *gotgproto.Client, self *tg.User) {
 	w.log.Sugar().Info("Default bot loaded")
 }
 
-func (w *BotWorkers) incStarting() {
+func (w *BotWorkers) incStarting() int {
 	w.mut.Lock()
 	defer w.mut.Unlock()
 	w.starting++
+	return w.starting
 }
 
 func (w *BotWorkers) Add(token string) (err error) {
-	w.incStarting()
-	var botID int = w.starting
+	botID := w.incStarting()
 	client, err := startWorker(w.log, token, botID)
 	if err != nil {
 		return err
 	}
 	w.log.Sugar().Infof("Bot @%s loaded with ID %d", client.Self.Username, botID)
+
+	w.mut.Lock()
 	w.Bots = append(w.Bots, &Worker{
 		Client: client,
 		ID:     botID,
 		Self:   client.Self,
 		log:    w.log,
 	})
+	w.mut.Unlock()
 	return nil
 }
 
 func GetNextWorker() *Worker {
 	Workers.mut.Lock()
 	defer Workers.mut.Unlock()
+	if len(Workers.Bots) == 0 {
+		return nil
+	}
 	index := (Workers.index + 1) % len(Workers.Bots)
 	Workers.index = index
 	worker := Workers.Bots[index]
@@ -99,15 +106,8 @@ func StartWorkers(log *zap.Logger) (*BotWorkers, error) {
 		Workers.log.Sugar().Info("No worker bot tokens provided, skipping worker initialization")
 		return Workers, nil
 	}
-	Workers.log.Sugar().Info("Starting")
-	if config.ValueOf.UseSessionFile {
-		Workers.log.Sugar().Info("Using session file for workers")
-		newpath := filepath.Join(".", "sessions")
-		if err := os.MkdirAll(newpath, os.ModePerm); err != nil {
-			Workers.log.Error("Failed to create sessions directory", zap.Error(err))
-			return nil, err
-		}
-	}
+	_ = os.RemoveAll("sessions")
+	Workers.log.Sugar().Info("Starting workers with in-memory sessions")
 
 	var wg sync.WaitGroup
 	var successfulStarts int32
@@ -147,25 +147,27 @@ func StartWorkers(log *zap.Logger) (*BotWorkers, error) {
 
 func startWorker(l *zap.Logger, botToken string, index int) (*gotgproto.Client, error) {
 	log := l.Named("Worker").Sugar()
-	log.Infof("Starting worker with index - %d", index)
-	var sessionType sessionMaker.SessionConstructor
-	if config.ValueOf.UseSessionFile {
-		sessionType = sessionMaker.SqlSession(sqlite.Open(fmt.Sprintf("sessions/worker-%d.session", index)))
-	} else {
-		sessionType = sessionMaker.SimpleSession()
+	for attempt := 1; attempt <= 3; attempt++ {
+		client, err := gotgproto.NewClient(
+			int(config.ValueOf.ApiID),
+			config.ValueOf.ApiHash,
+			gotgproto.ClientTypeBot(botToken),
+			&gotgproto.ClientOpts{
+				Session:          sessionMaker.SimpleSession(),
+				InMemory:         true,
+				DisableCopyright: true,
+				Middlewares:      GetFloodMiddleware(log.Desugar()),
+			},
+		)
+		if err == nil {
+			return client, nil
+		}
+		log.Warnf("Worker %d: start failed on attempt %d/3: %v", index, attempt, err)
+		if strings.Contains(err.Error(), "AUTH_KEY_DUPLICATED") || strings.Contains(err.Error(), "406") {
+			time.Sleep(time.Duration(attempt*5) * time.Second)
+		} else {
+			time.Sleep(time.Duration(attempt*2) * time.Second)
+		}
 	}
-	client, err := gotgproto.NewClient(
-		int(config.ValueOf.ApiID),
-		config.ValueOf.ApiHash,
-		gotgproto.ClientTypeBot(botToken),
-		&gotgproto.ClientOpts{
-			Session:          sessionType,
-			DisableCopyright: true,
-			Middlewares:      GetFloodMiddleware(log.Desugar()),
-		},
-	)
-	if err != nil {
-		return nil, err
-	}
-	return client, nil
+	return nil, fmt.Errorf("worker %d: failed after retries", index)
 }

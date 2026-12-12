@@ -37,15 +37,18 @@ func InitLogger(debugMode bool) {
 	})
 
 	var consoleLevel zapcore.Level
+	var fileLevel zapcore.Level
 	if debugMode {
 		consoleLevel = zapcore.DebugLevel
+		fileLevel = zapcore.DebugLevel
 	} else {
 		consoleLevel = zapcore.InfoLevel
+		fileLevel = zapcore.WarnLevel
 	}
 
 	core := zapcore.NewTee(
 		zapcore.NewCore(consoleEncoder, zapcore.AddSync(os.Stdout), consoleLevel),
-		zapcore.NewCore(fileEncoder, fileWriter, zapcore.DebugLevel),
+		zapcore.NewCore(fileEncoder, fileWriter, fileLevel),
 	)
 
 	Logger = zap.New(core, zap.AddStacktrace(zapcore.FatalLevel))

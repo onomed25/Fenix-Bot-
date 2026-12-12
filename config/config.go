@@ -38,23 +38,55 @@ func (au *allowedUsers) Decode(value string) error {
 }
 
 type config struct {
-	ApiID          int32        `envconfig:"API_ID" required:"true"`
-	ApiHash        string       `envconfig:"API_HASH" required:"true"`
-	BotToken       string       `envconfig:"BOT_TOKEN" required:"true"`
-	LogChannelID   int64        `envconfig:"LOG_CHANNEL" required:"true"`
-	Dev            bool         `envconfig:"DEV" default:"false"`
-	Port           int          `envconfig:"PORT" default:"8080"`
-	Host           string       `envconfig:"HOST" default:""`
-	HashLength     int          `envconfig:"HASH_LENGTH" default:"6"`
-	UseSessionFile bool         `envconfig:"USE_SESSION_FILE" default:"true"`
-	UserSession    string       `envconfig:"USER_SESSION"`
-	UsePublicIP    bool         `envconfig:"USE_PUBLIC_IP" default:"false"`
-	AllowedUsers   allowedUsers `envconfig:"ALLOWED_USERS"`
-	DisableLink    bool         `envconfig:"DISABLE_LINK" default:"false"`
-	FenixFlixAPIURL string      `envconfig:"FENIXFLIX_API_URL" default:""`
-	FenixFlixPassword string    `envconfig:"FENIXFLIX_PASSWORD" default:""`
-	StreamOnly     bool         `envconfig:"STREAM_ONLY" default:"false"`
-	MultiTokens    []string
+	ApiID             int32        `envconfig:"API_ID" required:"true"`
+	ApiHash           string       `envconfig:"API_HASH" required:"true"`
+	BotToken          string       `envconfig:"BOT_TOKEN"`
+	LogChannelID      int64        `envconfig:"LOG_CHANNEL"`
+	Dev               bool         `envconfig:"DEV" default:"false"`
+	Port              int          `envconfig:"PORT" default:"8080"`
+	Host              string       `envconfig:"HOST" default:""`
+	HashLength        int          `envconfig:"HASH_LENGTH" default:"6"`
+	UseSessionFile    bool         `envconfig:"USE_SESSION_FILE" default:"true"`
+	UserSession       string       `envconfig:"USER_SESSION"`
+	UsePublicIP       bool         `envconfig:"USE_PUBLIC_IP" default:"false"`
+	AllowedUsers      allowedUsers `envconfig:"ALLOWED_USERS"`
+	DisableLink       bool         `envconfig:"DISABLE_LINK" default:"false"`
+	FenixFlixAPIURL   string       `envconfig:"FENIXFLIX_API_URL" default:""`
+	FenixFlixPassword string       `envconfig:"FENIXFLIX_PASSWORD" default:""`
+	// AutoPostTargetChat receives copies of new posts from configured sources.
+	// Leave it empty to keep automatic publishing disabled.
+	AutoPostTargetChat string `envconfig:"AUTO_POST_TARGET_CHAT" default:""`
+	// AutoPostSourceChats is an optional comma-separated list of extra Telegram
+	// group/channel IDs to monitor, in addition to LOG_CHANNEL.
+	AutoPostSourceChats string `envconfig:"AUTO_POST_SOURCE_CHATS" default:""`
+	// UserbotSourceChats is monitored by the logged-in USER_SESSION. This lets
+	// the account copy posts from groups where a normal bot is not an admin.
+	UserbotSourceChats string `envconfig:"USERBOT_SOURCE_CHATS" default:""`
+	// UserbotSourceTopicIDs optionally restricts USERBOT_SOURCE_CHATS to forum
+	// topic root message IDs, for example 5121. Leave empty for all topics.
+	UserbotSourceTopicIDs string `envconfig:"USERBOT_SOURCE_TOPIC_IDS" default:""`
+	// UserbotTargetChat overrides AUTO_POST_TARGET_CHAT for copies made by the
+	// account session. Point this at LOG_CHANNEL when automatic FenixFlix ingest
+	// is enabled, so the regular bot can create a stream link for each file.
+	UserbotTargetChat string `envconfig:"USERBOT_TARGET_CHAT" default:""`
+	// Backfill imports older posts from one forum topic, newest first. A zero
+	// limit disables it; the saved cursor prevents duplicates after restarts.
+	UserbotBackfillSourceChat string `envconfig:"USERBOT_BACKFILL_SOURCE_CHAT" default:""`
+	UserbotBackfillTopicID    int    `envconfig:"USERBOT_BACKFILL_TOPIC_ID" default:"0"`
+	UserbotBackfillLimit      int    `envconfig:"USERBOT_BACKFILL_LIMIT" default:"0"`
+	// UserbotOnly starts only the account-based monitor. It is useful when no
+	// regular bot token or LOG_CHANNEL is available.
+	UserbotOnly    bool `envconfig:"USERBOT_ONLY" default:"false"`
+	AutoPostSilent bool `envconfig:"AUTO_POST_SILENT" default:"false"`
+	// AutoIngest turns files received in LOG_CHANNEL into FenixFlix upload
+	// candidates. Review is the safe default; publish sends only confident
+	// matches directly to the configured FenixFlix upload endpoint.
+	AutoIngestEnabled     bool   `envconfig:"AUTO_INGEST_ENABLED" default:"false"`
+	AutoIngestMode        string `envconfig:"AUTO_INGEST_MODE" default:"review"`
+	AutoIngestReviewChat  string `envconfig:"AUTO_INGEST_REVIEW_CHAT" default:""`
+	AutoIngestColaborador string `envconfig:"AUTO_INGEST_COLABORADOR" default:""`
+	StreamOnly            bool   `envconfig:"STREAM_ONLY" default:"false"`
+	MultiTokens           []string
 
 	// stream specific config
 	StreamConcurrency int `envconfig:"STREAM_CONCURRENCY" default:"4"`
@@ -97,6 +129,20 @@ func SetFlagsFromConfig(cmd *cobra.Command) {
 	cmd.Flags().Bool("stream-only", ValueOf.StreamOnly, "Run in stream-only mode (disable Telegram handlers)")
 	cmd.Flags().String("fenixflix-api-url", ValueOf.FenixFlixAPIURL, "FenixFlix API upload URL")
 	cmd.Flags().String("fenixflix-password", ValueOf.FenixFlixPassword, "FenixFlix upload password")
+	cmd.Flags().String("auto-post-target-chat", ValueOf.AutoPostTargetChat, "Telegram group/channel ID for automatic content copies")
+	cmd.Flags().String("auto-post-source-chats", ValueOf.AutoPostSourceChats, "Comma-separated Telegram group/channel IDs to monitor")
+	cmd.Flags().String("userbot-source-chats", ValueOf.UserbotSourceChats, "Comma-separated chats monitored by USER_SESSION")
+	cmd.Flags().String("userbot-source-topic-ids", ValueOf.UserbotSourceTopicIDs, "Comma-separated forum topic IDs monitored by USER_SESSION")
+	cmd.Flags().String("userbot-target-chat", ValueOf.UserbotTargetChat, "Destination chat for copies made by USER_SESSION")
+	cmd.Flags().String("userbot-backfill-source-chat", ValueOf.UserbotBackfillSourceChat, "Forum chat ID used to import older posts")
+	cmd.Flags().Int("userbot-backfill-topic-id", ValueOf.UserbotBackfillTopicID, "Forum topic message ID used to import older posts")
+	cmd.Flags().Int("userbot-backfill-limit", ValueOf.UserbotBackfillLimit, "Number of older posts to import per start")
+	cmd.Flags().Bool("userbot-only", ValueOf.UserbotOnly, "Run only the account-based monitor")
+	cmd.Flags().Bool("auto-post-silent", ValueOf.AutoPostSilent, "Send automatic content copies without notifications")
+	cmd.Flags().Bool("auto-ingest-enabled", ValueOf.AutoIngestEnabled, "Create FenixFlix candidates from files in LOG_CHANNEL")
+	cmd.Flags().String("auto-ingest-mode", ValueOf.AutoIngestMode, "FenixFlix ingest mode: review or publish")
+	cmd.Flags().String("auto-ingest-review-chat", ValueOf.AutoIngestReviewChat, "Chat that receives FenixFlix ingest review messages")
+	cmd.Flags().String("auto-ingest-colaborador", ValueOf.AutoIngestColaborador, "Collaborator name stored in automatic FenixFlix uploads")
 	cmd.Flags().String("multi-token-txt-file", "", "Multi token txt file (Not implemented)")
 	cmd.Flags().Int("stream-concurrency", ValueOf.StreamConcurrency, "Number of parallel block fetches")
 	cmd.Flags().Int("stream-buffer-count", ValueOf.StreamBufferCount, "Number of blocks to prefetch")
@@ -165,6 +211,62 @@ func (c *config) loadConfigFromArgs(log *zap.Logger, cmd *cobra.Command) {
 	if fenixflixPassword != "" {
 		os.Setenv("FENIXFLIX_PASSWORD", fenixflixPassword)
 	}
+	autoPostTargetChat, _ := cmd.Flags().GetString("auto-post-target-chat")
+	if autoPostTargetChat != "" {
+		os.Setenv("AUTO_POST_TARGET_CHAT", autoPostTargetChat)
+	}
+	autoPostSourceChats, _ := cmd.Flags().GetString("auto-post-source-chats")
+	if autoPostSourceChats != "" {
+		os.Setenv("AUTO_POST_SOURCE_CHATS", autoPostSourceChats)
+	}
+	userbotSourceChats, _ := cmd.Flags().GetString("userbot-source-chats")
+	if userbotSourceChats != "" {
+		os.Setenv("USERBOT_SOURCE_CHATS", userbotSourceChats)
+	}
+	userbotSourceTopicIDs, _ := cmd.Flags().GetString("userbot-source-topic-ids")
+	if userbotSourceTopicIDs != "" {
+		os.Setenv("USERBOT_SOURCE_TOPIC_IDS", userbotSourceTopicIDs)
+	}
+	userbotTargetChat, _ := cmd.Flags().GetString("userbot-target-chat")
+	if userbotTargetChat != "" {
+		os.Setenv("USERBOT_TARGET_CHAT", userbotTargetChat)
+	}
+	userbotBackfillSourceChat, _ := cmd.Flags().GetString("userbot-backfill-source-chat")
+	if userbotBackfillSourceChat != "" {
+		os.Setenv("USERBOT_BACKFILL_SOURCE_CHAT", userbotBackfillSourceChat)
+	}
+	userbotBackfillTopicID, _ := cmd.Flags().GetInt("userbot-backfill-topic-id")
+	if userbotBackfillTopicID > 0 {
+		os.Setenv("USERBOT_BACKFILL_TOPIC_ID", strconv.Itoa(userbotBackfillTopicID))
+	}
+	userbotBackfillLimit, _ := cmd.Flags().GetInt("userbot-backfill-limit")
+	if userbotBackfillLimit > 0 {
+		os.Setenv("USERBOT_BACKFILL_LIMIT", strconv.Itoa(userbotBackfillLimit))
+	}
+	userbotOnly, _ := cmd.Flags().GetBool("userbot-only")
+	if userbotOnly {
+		os.Setenv("USERBOT_ONLY", strconv.FormatBool(userbotOnly))
+	}
+	autoPostSilent, _ := cmd.Flags().GetBool("auto-post-silent")
+	if autoPostSilent {
+		os.Setenv("AUTO_POST_SILENT", strconv.FormatBool(autoPostSilent))
+	}
+	autoIngestEnabled, _ := cmd.Flags().GetBool("auto-ingest-enabled")
+	if autoIngestEnabled {
+		os.Setenv("AUTO_INGEST_ENABLED", strconv.FormatBool(autoIngestEnabled))
+	}
+	autoIngestMode, _ := cmd.Flags().GetString("auto-ingest-mode")
+	if autoIngestMode != "" {
+		os.Setenv("AUTO_INGEST_MODE", autoIngestMode)
+	}
+	autoIngestReviewChat, _ := cmd.Flags().GetString("auto-ingest-review-chat")
+	if autoIngestReviewChat != "" {
+		os.Setenv("AUTO_INGEST_REVIEW_CHAT", autoIngestReviewChat)
+	}
+	autoIngestColaborador, _ := cmd.Flags().GetString("auto-ingest-colaborador")
+	if autoIngestColaborador != "" {
+		os.Setenv("AUTO_INGEST_COLABORADOR", autoIngestColaborador)
+	}
 	multiTokens, _ := cmd.Flags().GetString("multi-token-txt-file")
 	if multiTokens != "" {
 		os.Setenv("MULTI_TOKEN_TXT_FILE", multiTokens)
@@ -227,6 +329,11 @@ func Load(log *zap.Logger, cmd *cobra.Command) {
 	defer log.Info("Loaded config")
 	ValueOf.setupEnvVars(log, cmd)
 	ValueOf.LogChannelID = int64(stripInt(log, int(ValueOf.LogChannelID)))
+	ValueOf.AutoIngestMode = strings.ToLower(strings.TrimSpace(ValueOf.AutoIngestMode))
+	if ValueOf.AutoIngestMode != "review" && ValueOf.AutoIngestMode != "publish" {
+		log.Sugar().Warnf("AUTO_INGEST_MODE must be review or publish; using review instead of %q", ValueOf.AutoIngestMode)
+		ValueOf.AutoIngestMode = "review"
+	}
 	if ValueOf.HashLength == 0 {
 		log.Sugar().Info("HASH_LENGTH can't be 0, defaulting to 6")
 		ValueOf.HashLength = 6
