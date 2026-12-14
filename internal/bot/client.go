@@ -19,7 +19,40 @@ import (
 	"github.com/celestix/gotgproto"
 	"github.com/celestix/gotgproto/sessionMaker"
 	"github.com/gotd/td/clock"
+	"github.com/gotd/td/telegram/dcs"
 )
+
+func dcNetwork() string {
+	if config.ValueOf.ForceIPv4 {
+		return "tcp4"
+	}
+	return "tcp"
+}
+
+// NewDCResolver returns a Telegram DC resolver with TCP keepalives and
+// IPv4-only dialing when FORCE_IPV4 is enabled (default true), avoiding
+// broken IPv6 tunnels on container hosts like Koyeb.
+func NewDCResolver() dcs.Resolver {
+	dialer := &net.Dialer{
+		Timeout:   10 * time.Second,
+		KeepAlive: 20 * time.Second,
+	}
+	return dcs.Plain(dcs.PlainOptions{
+		Network: dcNetwork(),
+		Dial:    dialer.DialContext,
+	})
+}
+
+func buildGotgLogger(log *zap.Logger) *zap.Logger {
+	if log == nil {
+		return zap.NewNop()
+	}
+	gotgLogger := log.Named("gotgproto")
+	if !config.ValueOf.Dev {
+		gotgLogger = gotgLogger.WithOptions(zap.IncreaseLevel(zapcore.WarnLevel))
+	}
+	return gotgLogger
+}
 
 var origSystemClock = clock.System
 
@@ -50,7 +83,7 @@ func SyncTime(log *zap.Logger) {
 	for _, host := range hosts {
 		conn, err := tls.DialWithDialer(
 			&net.Dialer{Timeout: 5 * time.Second},
-			"tcp",
+			dcNetwork(),
 			host+":443",
 			&tls.Config{ServerName: host},
 		)
@@ -146,20 +179,20 @@ func startClientOnce(log *zap.Logger) (*gotgproto.Client, error) {
 		_ = os.RemoveAll("sessions")
 
 		log.Info("Starting bot with fresh in-memory session")
-		gotgLogger := log.Named("gotgproto")
-		if !config.ValueOf.Dev {
-			gotgLogger = gotgLogger.WithOptions(zap.IncreaseLevel(zapcore.WarnLevel))
-		}
+		gotgLogger := buildGotgLogger(log)
 		client, err := gotgproto.NewClient(
 			int(config.ValueOf.ApiID),
 			config.ValueOf.ApiHash,
 			gotgproto.ClientTypeBot(config.ValueOf.BotToken),
 			&gotgproto.ClientOpts{
-				Session:          sessionMaker.SimpleSession(),
-				InMemory:         true,
-				DisableCopyright: true,
-				Logger:           gotgLogger,
-				Middlewares:      GetFloodWaitOnlyMiddleware(log),
+				Session:           sessionMaker.SimpleSession(),
+				InMemory:          true,
+				DisableCopyright:  true,
+				Logger:            gotgLogger,
+				Resolver:          NewDCResolver(),
+				NoUpdates:         config.ValueOf.StreamOnly,
+				CompressThreshold: -1,
+				Middlewares:       GetFloodWaitOnlyMiddleware(log),
 			},
 		)
 		resultChan <- struct {

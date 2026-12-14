@@ -32,6 +32,10 @@ func calculateBlockSize(start, end int64) int64 {
 	}
 }
 
+// FailoverFunc switches the stream pipe to a healthy MTProto client and
+// matching per-bot InputFileLocation when the current worker's engine closes.
+type FailoverFunc func(ctx context.Context, cause error) (*gotgproto.Client, tg.InputFileLocationClass, error)
+
 // StreamPipe reads data from Telegram with concurrent prefetching. implements `io.ReadCloser`.
 // credits: [teldrive](https://github.com/tgdrive/teldrive/blob/1071a6e8b5a4076cacc5a0989ef245fae517d837/internal/reader/tg_reader.go)
 type StreamPipe struct {
@@ -40,9 +44,11 @@ type StreamPipe struct {
 	log    *zap.Logger
 
 	// tg connection
-	client    *gotgproto.Client
-	location  tg.InputFileLocationClass
-	fetchFunc func(ctx context.Context, offset int64) ([]byte, error)
+	targetMu     sync.RWMutex
+	client       *gotgproto.Client
+	location     tg.InputFileLocationClass
+	failoverFunc FailoverFunc
+	fetchFunc    func(ctx context.Context, offset int64) ([]byte, error)
 
 	// range stuff
 	start      int64
@@ -70,6 +76,19 @@ func NewStreamPipe(
 	start, end int64,
 	log *zap.Logger,
 ) (io.ReadCloser, error) {
+	return NewStreamPipeWithFailover(ctx, client, location, start, end, log, nil)
+}
+
+// NewStreamPipeWithFailover creates a StreamPipe that can switch to another
+// healthy bot worker mid-stream if the active MTProto engine closes.
+func NewStreamPipeWithFailover(
+	ctx context.Context,
+	client *gotgproto.Client,
+	location tg.InputFileLocationClass,
+	start, end int64,
+	log *zap.Logger,
+	failoverFunc FailoverFunc,
+) (io.ReadCloser, error) {
 
 	if start > end {
 		return nil, fmt.Errorf("invalid range: start (%d) > end (%d)", start, end)
@@ -81,16 +100,17 @@ func NewStreamPipe(
 	blockSize := calculateBlockSize(start, end)
 
 	p := &StreamPipe{
-		ctx:        ctx,
-		cancel:     cancel,
-		log:        log.Named("StreamPipe"),
-		client:     client,
-		location:   location,
-		start:      start,
-		end:        end,
-		blockSize:  blockSize,
-		totalBytes: totalBytes,
-		blockQueue: make(chan []byte, config.ValueOf.StreamBufferCount),
+		ctx:          ctx,
+		cancel:       cancel,
+		log:          log.Named("StreamPipe"),
+		client:       client,
+		location:     location,
+		failoverFunc: failoverFunc,
+		start:        start,
+		end:          end,
+		blockSize:    blockSize,
+		totalBytes:   totalBytes,
+		blockQueue:   make(chan []byte, config.ValueOf.StreamBufferCount),
 	}
 	p.fetchFunc = p.downloadBlock
 
@@ -98,6 +118,33 @@ func NewStreamPipe(
 	go p.prefetch()
 
 	return p, nil
+}
+
+func (p *StreamPipe) getTarget() (*gotgproto.Client, tg.InputFileLocationClass) {
+	p.targetMu.RLock()
+	defer p.targetMu.RUnlock()
+	return p.client, p.location
+}
+
+func (p *StreamPipe) tryFailover(ctx context.Context, failedClient *gotgproto.Client, cause error) bool {
+	if p.failoverFunc == nil || p.ctx.Err() != nil {
+		return false
+	}
+	p.targetMu.Lock()
+	defer p.targetMu.Unlock()
+
+	// Another concurrent block goroutine already switched away from failedClient.
+	if p.client != failedClient {
+		return true
+	}
+
+	newClient, newLocation, err := p.failoverFunc(ctx, cause)
+	if err != nil || newClient == nil || newLocation == nil {
+		return false
+	}
+	p.client = newClient
+	p.location = newLocation
+	return true
 }
 
 // Read implements io.Reader
@@ -328,6 +375,7 @@ func (p *StreamPipe) downloadBlockWithRetry(offset int64) ([]byte, error) {
 			return nil, p.ctx.Err()
 		}
 
+		usedClient, _ := p.getTarget()
 		ctx, cancel := context.WithTimeout(p.ctx, time.Duration(timeoutSec)*time.Second)
 		data, err := utils.TimeFuncWithResult(p.log, "downloadBlock", func() ([]byte, error) {
 			return fetch(ctx, offset)
@@ -348,6 +396,16 @@ func (p *StreamPipe) downloadBlockWithRetry(offset int64) ([]byte, error) {
 		// no point sleeping after the final attempt
 		if attempt == maxRetries-1 {
 			break
+		}
+
+		// If the worker's MTProto engine died, switch immediately to a healthy worker.
+		if utils.IsDeadEngineError(err) {
+			fCtx, fCancel := context.WithTimeout(p.ctx, 10*time.Second)
+			switched := p.tryFailover(fCtx, usedClient, err)
+			fCancel()
+			if switched {
+				continue
+			}
 		}
 
 		waitDur := backoff
@@ -378,10 +436,11 @@ func (p *StreamPipe) downloadBlockWithRetry(offset int64) ([]byte, error) {
 // downloadBlock fetches a single block from Telegram.
 func (p *StreamPipe) downloadBlock(ctx context.Context, offset int64) ([]byte, error) {
 	p.log.Debug("Downloading block", zap.Int64("offset", offset), zap.Int64("blockSize", p.blockSize))
-	res, err := p.client.API().UploadGetFile(ctx, &tg.UploadGetFileRequest{
+	client, location := p.getTarget()
+	res, err := client.API().UploadGetFile(ctx, &tg.UploadGetFileRequest{
 		Offset:   offset,
 		Limit:    int(p.blockSize),
-		Location: p.location,
+		Location: location,
 	})
 
 	if err != nil {

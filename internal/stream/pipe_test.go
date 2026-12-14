@@ -1,6 +1,7 @@
 package stream
 
 import (
+	"EverythingSuckz/fsb/config"
 	"bytes"
 	"context"
 	"errors"
@@ -9,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/celestix/gotgproto"
+	"github.com/gotd/td/tg"
 	"github.com/gotd/td/tgerr"
 	"go.uber.org/zap"
 )
@@ -145,6 +148,82 @@ func TestStreamPipeFloodWaitCancelsImmediately(t *testing.T) {
 	}
 	if elapsed > 500*time.Millisecond {
 		t.Fatalf("expected fast cancellation during FLOOD_WAIT, took %v", elapsed)
+	}
+}
+
+func TestStreamPipeFailoverOnDeadEngineConcurrent(t *testing.T) {
+	origConc := config.ValueOf.StreamConcurrency
+	origBuf := config.ValueOf.StreamBufferCount
+	origRetries := config.ValueOf.StreamMaxRetries
+	config.ValueOf.StreamConcurrency = 4
+	config.ValueOf.StreamBufferCount = 4
+	config.ValueOf.StreamMaxRetries = 3
+	defer func() {
+		config.ValueOf.StreamConcurrency = origConc
+		config.ValueOf.StreamBufferCount = origBuf
+		config.ValueOf.StreamMaxRetries = origRetries
+	}()
+
+	deadClient := &gotgproto.Client{}
+	healthyClient := &gotgproto.Client{}
+	locA := &tg.InputDocumentFileLocation{ID: 1, AccessHash: 111}
+	locB := &tg.InputDocumentFileLocation{ID: 1, AccessHash: 222}
+
+	const blockSize = 64 * 1024
+	const totalBytes = blockSize * 4 // 4 blocks fetched concurrently in 1 batch
+
+	var failoverCalls atomic.Int32
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	p := &StreamPipe{
+		ctx:        ctx,
+		cancel:     cancel,
+		log:        zap.NewNop(),
+		client:     deadClient,
+		location:   locA,
+		start:      0,
+		end:        totalBytes - 1,
+		blockSize:  blockSize,
+		totalBytes: totalBytes,
+		blockQueue: make(chan []byte, 4),
+		failoverFunc: func(ctx context.Context, cause error) (*gotgproto.Client, tg.InputFileLocationClass, error) {
+			failoverCalls.Add(1)
+			return healthyClient, locB, nil
+		},
+	}
+	p.fetchFunc = func(ctx context.Context, offset int64) ([]byte, error) {
+		curClient, curLoc := p.getTarget()
+		if curClient == deadClient {
+			return nil, errors.New("rpcDoRequest: retryUntilAck: engine forcibly closed: context canceled")
+		}
+		docLoc, ok := curLoc.(*tg.InputDocumentFileLocation)
+		if !ok || docLoc.AccessHash != 222 {
+			return nil, errors.New("stale per-bot location after failover")
+		}
+		buf := bytes.Repeat([]byte{byte('A' + (offset / blockSize))}, blockSize)
+		return buf, nil
+	}
+
+	go p.prefetch()
+
+	var out bytes.Buffer
+	written, err := io.Copy(&out, p)
+	if err != nil {
+		t.Fatalf("expected seamless stream failover, got error: %v", err)
+	}
+	if written != totalBytes {
+		t.Fatalf("written=%d, want %d", written, totalBytes)
+	}
+	if calls := failoverCalls.Load(); calls != 1 {
+		t.Fatalf("expected deduplicated single failover call across 4 concurrent blocks, got %d", calls)
+	}
+	data := out.Bytes()
+	for idx, wantByte := range []byte{'A', 'B', 'C', 'D'} {
+		start := idx * blockSize
+		if data[start] != wantByte || data[start+blockSize-1] != wantByte {
+			t.Fatalf("corrupted block %d after failover", idx)
+		}
 	}
 }
 

@@ -5,11 +5,14 @@ import (
 	"EverythingSuckz/fsb/internal/stream"
 	"EverythingSuckz/fsb/internal/types"
 	"EverythingSuckz/fsb/internal/utils"
+	"context"
 	"fmt"
 	"io"
 	"net/http"
 	"strconv"
+	"sync"
 
+	"github.com/celestix/gotgproto"
 	"github.com/gotd/td/tg"
 	range_parser "github.com/quantumsheep/range-parser"
 	"go.uber.org/zap"
@@ -48,21 +51,27 @@ func getStreamRoute(ctx *gin.Context) {
 		http.Error(w, "Bot is starting up, please retry shortly", http.StatusServiceUnavailable)
 		return
 	}
+	client := worker.GetClient()
 
 	file, err := utils.TimeFuncWithResult(log, "FileFromMessage", func() (*types.File, error) {
-		return utils.FileFromMessage(ctx, worker.Client, messageID)
+		return utils.FileFromMessage(ctx, client, messageID)
 	})
+	if err != nil && r.Context().Err() == nil && utils.IsDeadEngineError(err) {
+		worker.ReportEngineError(err)
+		if alt := bot.GetNextHealthyWorker(worker.ID); alt != nil && alt.ID != worker.ID {
+			worker = alt
+			client = worker.GetClient()
+			file, err = utils.TimeFuncWithResult(log, "FileFromMessage", func() (*types.File, error) {
+				return utils.FileFromMessage(ctx, client, messageID)
+			})
+		}
+	}
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 
-	expectedHash := utils.PackFile(
-		file.FileName,
-		file.FileSize,
-		file.MimeType,
-		file.ID,
-	)
+	expectedHash := file.EnsureHash()
 	if !utils.CheckHash(authHash, expectedHash) {
 		http.Error(w, "invalid hash", http.StatusBadRequest)
 		return
@@ -70,11 +79,24 @@ func getStreamRoute(ctx *gin.Context) {
 
 	// for photo messages
 	if file.FileSize == 0 {
-		res, err := worker.Client.API().UploadGetFile(ctx, &tg.UploadGetFileRequest{
+		res, err := client.API().UploadGetFile(ctx, &tg.UploadGetFileRequest{
 			Location: file.Location,
 			Offset:   0,
 			Limit:    1024 * 1024,
 		})
+		if err != nil && r.Context().Err() == nil && utils.IsDeadEngineError(err) {
+			worker.ReportEngineError(err)
+			if alt := bot.GetNextHealthyWorker(worker.ID); alt != nil && alt.ID != worker.ID {
+				altClient := alt.GetClient()
+				if altFile, fErr := utils.FileFromMessage(ctx, altClient, messageID); fErr == nil {
+					res, err = altClient.API().UploadGetFile(ctx, &tg.UploadGetFileRequest{
+						Location: altFile.Location,
+						Offset:   0,
+						Limit:    1024 * 1024,
+					})
+				}
+			}
+		}
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
@@ -132,7 +154,27 @@ func getStreamRoute(ctx *gin.Context) {
 	ctx.Header("Content-Disposition", fmt.Sprintf("%s; filename=\"%s\"", disposition, file.FileName))
 
 	if r.Method != "HEAD" {
-		pipe, err := stream.NewStreamPipe(ctx, worker.Client, file.Location, start, end, log)
+		var workerMu sync.Mutex
+		activeWorker := worker
+		failover := func(fCtx context.Context, cause error) (*gotgproto.Client, tg.InputFileLocationClass, error) {
+			workerMu.Lock()
+			defer workerMu.Unlock()
+
+			activeWorker.ReportEngineError(cause)
+			alt := bot.GetNextHealthyWorker(activeWorker.ID)
+			if alt == nil || alt.ID == activeWorker.ID {
+				return nil, nil, cause
+			}
+			altClient := alt.GetClient()
+			altFile, fErr := utils.FileFromMessage(fCtx, altClient, messageID)
+			if fErr != nil {
+				return nil, nil, fErr
+			}
+			activeWorker = alt
+			return altClient, altFile.Location, nil
+		}
+
+		pipe, err := stream.NewStreamPipeWithFailover(ctx, client, file.Location, start, end, log, failover)
 		if err != nil {
 			log.Error("Failed to create stream pipe", zap.Error(err))
 			return

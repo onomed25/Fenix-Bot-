@@ -40,6 +40,20 @@ func IsClientDisconnectError(err error) bool {
 		strings.Contains(errStr, "forcibly closed")
 }
 
+// IsDeadEngineError reports whether an MTProto RPC failed because the
+// underlying gotd engine or session closed and the worker needs failover/recovery.
+func IsDeadEngineError(err error) bool {
+	if err == nil {
+		return false
+	}
+	errStr := err.Error()
+	return strings.Contains(errStr, "engine forcibly closed") ||
+		strings.Contains(errStr, "engine was closed") ||
+		strings.Contains(errStr, "AUTH_KEY_UNREGISTERED") ||
+		strings.Contains(errStr, "AUTH_KEY_DUPLICATED") ||
+		strings.Contains(errStr, "SESSION_REVOKED")
+}
+
 // telegram helper functions
 // TODO: move these to a separate package if they grow too large
 
@@ -77,13 +91,15 @@ func FileFromMedia(media tg.MessageMediaClass) (*types.File, error) {
 				break
 			}
 		}
-		return &types.File{
+		f := &types.File{
 			Location: document.AsInputDocumentFileLocation(),
 			FileSize: document.Size,
 			FileName: fileName,
 			MimeType: document.MimeType,
 			ID:       document.ID,
-		}, nil
+		}
+		f.EnsureHash()
+		return f, nil
 	case *tg.MessageMediaPhoto:
 		photo, ok := media.Photo.AsNotEmpty()
 		if !ok {
@@ -103,13 +119,15 @@ func FileFromMedia(media tg.MessageMediaClass) (*types.File, error) {
 		location.AccessHash = photo.GetAccessHash()
 		location.FileReference = photo.GetFileReference()
 		location.ThumbSize = size.GetType()
-		return &types.File{
+		f := &types.File{
 			Location: location,
 			FileSize: 0, // caller should judge if this is a photo or not
 			FileName: fmt.Sprintf("photo_%d.jpg", photo.GetID()),
 			MimeType: "image/jpeg",
 			ID:       photo.GetID(),
-		}, nil
+		}
+		f.EnsureHash()
+		return f, nil
 	}
 	return nil, fmt.Errorf("unexpected type %T", media)
 }
@@ -120,6 +138,7 @@ func FileFromMessage(ctx context.Context, client *gotgproto.Client, messageID in
 	var cachedMedia types.File
 	err := cache.GetCache().Get(key, &cachedMedia)
 	if err == nil {
+		cachedMedia.EnsureHash()
 		log.Debug("Using cached media message properties", zap.Int("messageID", messageID), zap.Int64("clientID", client.Self.ID))
 		return &cachedMedia, nil
 	}
@@ -132,6 +151,7 @@ func FileFromMessage(ctx context.Context, client *gotgproto.Client, messageID in
 	if err != nil {
 		return nil, err
 	}
+	file.EnsureHash()
 	err = cache.GetCache().Set(
 		key,
 		file,

@@ -86,6 +86,7 @@ type config struct {
 	AutoIngestReviewChat  string `envconfig:"AUTO_INGEST_REVIEW_CHAT" default:""`
 	AutoIngestColaborador string `envconfig:"AUTO_INGEST_COLABORADOR" default:""`
 	StreamOnly            bool   `envconfig:"STREAM_ONLY" default:"false"`
+	ForceIPv4             bool   `envconfig:"FORCE_IPV4" default:"true"`
 	MultiTokens           []string
 
 	// stream specific config
@@ -127,6 +128,7 @@ func SetFlagsFromConfig(cmd *cobra.Command) {
 	cmd.Flags().Bool("use-public-ip", ValueOf.UsePublicIP, "Use public IP instead of local IP")
 	cmd.Flags().Bool("disable-link", ValueOf.DisableLink, "Disable link generation and forwarding for files")
 	cmd.Flags().Bool("stream-only", ValueOf.StreamOnly, "Run in stream-only mode (disable Telegram handlers)")
+	cmd.Flags().Bool("force-ipv4", true, "Force IPv4 (tcp4) connections to Telegram DCs")
 	cmd.Flags().String("fenixflix-api-url", ValueOf.FenixFlixAPIURL, "FenixFlix API upload URL")
 	cmd.Flags().String("fenixflix-password", ValueOf.FenixFlixPassword, "FenixFlix upload password")
 	cmd.Flags().String("auto-post-target-chat", ValueOf.AutoPostTargetChat, "Telegram group/channel ID for automatic content copies")
@@ -202,6 +204,10 @@ func (c *config) loadConfigFromArgs(log *zap.Logger, cmd *cobra.Command) {
 	streamOnly, _ := cmd.Flags().GetBool("stream-only")
 	if streamOnly {
 		os.Setenv("STREAM_ONLY", strconv.FormatBool(streamOnly))
+	}
+	if cmd.Flags().Changed("force-ipv4") {
+		forceIPv4, _ := cmd.Flags().GetBool("force-ipv4")
+		os.Setenv("FORCE_IPV4", strconv.FormatBool(forceIPv4))
 	}
 	fenixflixAPIURL, _ := cmd.Flags().GetString("fenixflix-api-url")
 	if fenixflixAPIURL != "" {

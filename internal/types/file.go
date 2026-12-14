@@ -15,6 +15,19 @@ type File struct {
 	FileName string
 	MimeType string
 	ID       int64
+	FullHash string
+}
+
+func (f *File) EnsureHash() string {
+	if f.FullHash == "" {
+		f.FullHash = (&HashableFileStruct{
+			FileName: f.FileName,
+			FileSize: f.FileSize,
+			MimeType: f.MimeType,
+			FileID:   f.ID,
+		}).Pack()
+	}
+	return f.FullHash
 }
 
 type HashableFileStruct struct {

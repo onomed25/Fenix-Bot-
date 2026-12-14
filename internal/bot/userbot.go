@@ -48,9 +48,11 @@ func StartUserBot(l *zap.Logger) {
 		config.ValueOf.ApiHash,
 		gotgproto.ClientTypePhone(""),
 		&gotgproto.ClientOpts{
-			Session:          sessionMaker.PyrogramSession(config.ValueOf.UserSession),
-			InMemory:         true,
-			DisableCopyright: true,
+			Session:           sessionMaker.PyrogramSession(config.ValueOf.UserSession),
+			InMemory:          true,
+			DisableCopyright:  true,
+			Resolver:          NewDCResolver(),
+			CompressThreshold: -1,
 		},
 	)
 	if err != nil {
